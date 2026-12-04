@@ -1,0 +1,15 @@
+# Build outputs
+/kura
+dist/
+*.exe
+*.test
+*.out
+coverage.*
+
+# macOS
+.DS_Store
+._*
+
+# Secrets / local environment
+.env
+.env.*
