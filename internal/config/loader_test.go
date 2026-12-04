@@ -1,0 +1,620 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func loadFromYAML(t *testing.T, home, content string) (*ResolvedConfig, error) {
+	t.Helper()
+	return LoadFromReader(strings.NewReader(content), LoadOptions{
+		ConfigPath: "test-config.yaml",
+		HomeDir:    home,
+	})
+}
+
+func assertConfigError(t *testing.T, err error, wantSubstr string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected *config.Error containing %q, got nil", wantSubstr)
+	}
+	var cfgErr *Error
+	if !errors.As(err, &cfgErr) {
+		t.Fatalf("expected *config.Error, got %T (%v)", err, err)
+	}
+	if wantSubstr != "" && !strings.Contains(err.Error(), wantSubstr) {
+		t.Fatalf("error = %q, want substring %q", err.Error(), wantSubstr)
+	}
+}
+
+func TestLoadValidConfigAndInheritance(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("CUSTOM_CFG_DIR", "custom-tools")
+
+	yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups/dotfiles"
+  exclude:
+    - "**/.git/**"
+  sources:
+    - "~/.gitconfig"
+    - path: ".zshrc"
+      exclude:
+        - "*.bak"
+profiles:
+  zeta:
+    sources:
+      - "~/.config/$CUSTOM_CFG_DIR/settings.toml"
+      - path: "/etc/hosts"
+  alpha:
+    symlinks: follow
+    destination: "~/AltBackups"
+    sources:
+      - path: "~/.Brewfile"
+        dest: "homebrew/Brewfile"
+`
+
+	cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+	if err != nil {
+		t.Fatalf("LoadFromReader unexpected error: %v", err)
+	}
+
+	if cfg.Version != CurrentVersion {
+		t.Fatalf("Version = %d, want %d", cfg.Version, CurrentVersion)
+	}
+	if got, want := cfg.ProfileNames(), []string{"alpha", "zeta"}; !slices.Equal(got, want) {
+		t.Fatalf("ProfileNames() = %v, want %v", got, want)
+	}
+
+	zeta := cfg.Profiles["zeta"]
+	if !zeta.MirrorPaths || !zeta.UseDefaultExcludes || !zeta.InheritDefaults {
+		t.Fatalf("expected bool defaults to be true on zeta: %+v", zeta)
+	}
+	if zeta.Symlinks != SymlinkPreserve {
+		t.Fatalf("zeta.Symlinks = %q, want %q", zeta.Symlinks, SymlinkPreserve)
+	}
+	if len(zeta.Sources) != 4 {
+		t.Fatalf("len(zeta.Sources) = %d, want 4", len(zeta.Sources))
+	}
+
+	// Verify inherited defaults + profile sources + exclude layering.
+	if !zeta.Sources[0].FromDefaults || zeta.Sources[0].DestPath != filepath.Join(fakeHome, "Backups", "dotfiles", ".gitconfig") {
+		t.Fatalf("unexpected zeta.Sources[0]: %+v", zeta.Sources[0])
+	}
+	if !zeta.Sources[1].FromDefaults || !slices.Contains(zeta.Sources[1].Excludes, "*.bak") || !slices.Contains(zeta.Sources[1].Excludes, "**/.DS_Store") {
+		t.Fatalf("unexpected zeta.Sources[1]: %+v", zeta.Sources[1])
+	}
+	if zeta.Sources[2].FromDefaults || zeta.Sources[2].DestPath != filepath.Join(fakeHome, "Backups", "dotfiles", ".config", "custom-tools", "settings.toml") {
+		t.Fatalf("unexpected zeta.Sources[2]: %+v", zeta.Sources[2])
+	}
+	if zeta.Sources[3].DestPath != filepath.Join(fakeHome, "Backups", "dotfiles", "_root", "etc", "hosts") {
+		t.Fatalf("outside-$HOME mapping = %q", zeta.Sources[3].DestPath)
+	}
+
+	alpha := cfg.Profiles["alpha"]
+	if alpha.Symlinks != SymlinkFollow {
+		t.Fatalf("alpha.Symlinks = %q, want %q", alpha.Symlinks, SymlinkFollow)
+	}
+	if alpha.Sources[2].DestPath != filepath.Join(fakeHome, "AltBackups", "homebrew", "Brewfile") {
+		t.Fatalf("explicit dest mapping = %q", alpha.Sources[2].DestPath)
+	}
+}
+
+func TestProfileOverridesDefaultSource(t *testing.T) {
+	fakeHome := t.TempDir()
+	yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups"
+  sources:
+    - "~/.gitconfig"
+    - path: "~/.ssh"
+      exclude:
+        - "**/id_*"
+profiles:
+  shell:
+    sources:
+      - path: ".SSH"
+        dest: "ssh-override"
+        exclude:
+          - "**/known_hosts.old"
+`
+	cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+	if err != nil {
+		t.Fatalf("LoadFromReader unexpected error: %v", err)
+	}
+
+	shell := cfg.Profiles["shell"]
+	if len(shell.Sources) != 2 {
+		t.Fatalf("len(shell.Sources) = %d, want 2 (override in place)", len(shell.Sources))
+	}
+
+	overridden := shell.Sources[1]
+	if overridden.FromDefaults {
+		t.Fatalf("expected overridden source FromDefaults=false, got true")
+	}
+	if overridden.DestPath != filepath.Join(fakeHome, "Backups", "ssh-override") {
+		t.Fatalf("overridden.DestPath = %q", overridden.DestPath)
+	}
+	if !slices.Contains(overridden.Excludes, "**/known_hosts.old") {
+		t.Fatalf("expected profile source exclude in %v", overridden.Excludes)
+	}
+	if slices.Contains(overridden.Excludes, "**/id_*") {
+		t.Fatalf("overridden default source exclude should have been replaced, got %v", overridden.Excludes)
+	}
+}
+
+func TestPointerBoolExplicitFalseAndInheritDefaultsFalse(t *testing.T) {
+	fakeHome := t.TempDir()
+	yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups"
+  symlinks: follow
+  sources:
+    - "~/.zshrc"
+profiles:
+  minimal:
+    inherit_defaults: false
+    mirror_paths: false
+    use_default_excludes: false
+    sources:
+      - "~/.config/ghostty/config"
+`
+	cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+	if err != nil {
+		t.Fatalf("LoadFromReader unexpected error: %v", err)
+	}
+
+	p := cfg.Profiles["minimal"]
+	if p.InheritDefaults || p.MirrorPaths || p.UseDefaultExcludes {
+		t.Fatalf("expected all bool flags false, got %+v", p)
+	}
+	if p.Destination != filepath.Join(fakeHome, "Backups") {
+		t.Fatalf("expected inherited destination, got %q", p.Destination)
+	}
+	if p.Symlinks != SymlinkFollow {
+		t.Fatalf("expected inherited symlinks=follow, got %q", p.Symlinks)
+	}
+	if len(p.Excludes) != 0 {
+		t.Fatalf("expected zero excludes when use_default_excludes=false, got %v", p.Excludes)
+	}
+	if len(p.Sources) != 1 || p.Sources[0].DestPath != filepath.Join(fakeHome, "Backups", "config") {
+		t.Fatalf("expected flat destination without defaults.sources, got %+v", p.Sources)
+	}
+}
+
+func TestStrictSchemaAndSourceEntryErrors(t *testing.T) {
+	fakeHome := t.TempDir()
+
+	tests := []struct {
+		name       string
+		yaml       string
+		wantSubstr string
+	}{
+		{
+			name:       "empty file",
+			yaml:       "   \n",
+			wantSubstr: "empty",
+		},
+		{
+			name: "multi-document YAML",
+			yaml: `
+version: 1
+profiles:
+  a:
+    destination: "~/B"
+    sources: ["~/.zshrc"]
+---
+version: 1
+`,
+			wantSubstr: "multiple YAML documents",
+		},
+		{
+			name: "missing version",
+			yaml: `
+profiles:
+  a:
+    destination: "~/B"
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "missing required field \"version\"",
+		},
+		{
+			name: "unsupported version",
+			yaml: `
+version: 2
+profiles:
+  a:
+    destination: "~/B"
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "unsupported config version 2",
+		},
+		{
+			name: "unknown top-level field",
+			yaml: `
+version: 1
+backup_destination: "~/B"
+profiles:
+  a:
+    destination: "~/B"
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "backup_destination",
+		},
+		{
+			name: "unknown defaults field",
+			yaml: `
+version: 1
+defaults:
+  unknown_opt: true
+profiles:
+  a:
+    destination: "~/B"
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "unknown_opt",
+		},
+		{
+			name: "unknown profile field",
+			yaml: `
+version: 1
+profiles:
+  a:
+    destination: "~/B"
+    typo_flag: true
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "typo_flag",
+		},
+		{
+			name: "unknown source entry field includes line and column",
+			yaml: `version: 1
+profiles:
+  a:
+    destination: "~/B"
+    sources:
+      - path: "~/.zshrc"
+        target: "zshrc"
+`,
+			wantSubstr: "line 7, column 9: unknown field \"target\" in source entry",
+		},
+		{
+			name: "duplicate key in source entry",
+			yaml: `version: 1
+profiles:
+  a:
+    destination: "~/B"
+    sources:
+      - path: "~/.zshrc"
+        path: "~/.bashrc"
+`,
+			wantSubstr: "duplicate field \"path\"",
+		},
+		{
+			name: "unquoted tilde null in source entry",
+			yaml: `version: 1
+profiles:
+  a:
+    destination: "~/B"
+    sources:
+      - "~/.zshrc"
+      - ~
+`,
+			wantSubstr: "must be a string path",
+		},
+		{
+			name: "integer scalar in source entry",
+			yaml: `version: 1
+profiles:
+  a:
+    destination: "~/B"
+    sources:
+      - 123
+`,
+			wantSubstr: "must be a string path",
+		},
+		{
+			name: "non-string exclude item in source entry",
+			yaml: `version: 1
+profiles:
+  a:
+    destination: "~/B"
+    sources:
+      - path: "~/.ssh"
+        exclude:
+          - 123
+`,
+			wantSubstr: "exclude item must be a string",
+		},
+		{
+			name: "invalid defaults symlinks mode",
+			yaml: `
+version: 1
+defaults:
+  symlinks: copy
+profiles:
+  a:
+    destination: "~/B"
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "defaults.symlinks: invalid mode \"copy\"",
+		},
+		{
+			name: "invalid profile symlinks mode",
+			yaml: `
+version: 1
+profiles:
+  a:
+    destination: "~/B"
+    symlinks: dereference
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "profiles.a.symlinks: invalid mode \"dereference\"",
+		},
+		{
+			name: "no profiles defined",
+			yaml: `
+version: 1
+defaults:
+  destination: "~/B"
+`,
+			wantSubstr: "at least one profile must be defined",
+		},
+		{
+			name: "missing destination",
+			yaml: `
+version: 1
+profiles:
+  a:
+    sources: ["~/.zshrc"]
+`,
+			wantSubstr: "destination is required",
+		},
+		{
+			name: "profile has no sources",
+			yaml: `
+version: 1
+defaults:
+  destination: "~/B"
+profiles:
+  a: {}
+`,
+			wantSubstr: "no sources configured",
+		},
+		{
+			name: "duplicate source inside same profile",
+			yaml: `
+version: 1
+defaults:
+  destination: "~/B"
+profiles:
+  a:
+    sources:
+      - "~/.zshrc"
+      - ".zshrc"
+`,
+			wantSubstr: "duplicate source path",
+		},
+		{
+			name: "duplicate source inside defaults",
+			yaml: `
+version: 1
+defaults:
+  destination: "~/B"
+  sources:
+    - "~/.zshrc"
+    - ".zshrc"
+profiles:
+  a: {}
+`,
+			wantSubstr: "defaults.sources[1]: duplicate source path",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadFromYAML(t, fakeHome, tc.yaml)
+			assertConfigError(t, err, tc.wantSubstr)
+		})
+	}
+}
+
+func TestExplicitDestTraversalAndValidation(t *testing.T) {
+	fakeHome := t.TempDir()
+
+	for _, badDest := range []string{
+		"/abs/path",
+		"..",
+		"../escape",
+		"a/../../escape",
+		".",
+		"   ",
+	} {
+		t.Run("reject_"+badDest, func(t *testing.T) {
+			yamlCfg := `
+version: 1
+profiles:
+  a:
+    destination: "~/Backups"
+    sources:
+      - path: "~/.zshrc"
+        dest: "` + badDest + `"
+`
+			_, err := loadFromYAML(t, fakeHome, yamlCfg)
+			assertConfigError(t, err, "dest")
+		})
+	}
+}
+
+func TestCollisionDetection(t *testing.T) {
+	fakeHome := t.TempDir()
+
+	t.Run("mirror_paths false flat basename collision", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+profiles:
+  shell:
+    destination: "~/Backups"
+    mirror_paths: false
+    sources:
+      - "~/.config/ghostty/config"
+      - "~/.ssh/config"
+`
+		_, err := loadFromYAML(t, fakeHome, yamlCfg)
+		assertConfigError(t, err, "destination collision")
+	})
+
+	t.Run("APFS case-insensitive explicit dest collision", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+profiles:
+  shell:
+    destination: "~/Backups"
+    sources:
+      - path: "~/.config/ghostty/config"
+        dest: "Config"
+      - path: "~/.ssh/config"
+        dest: "config"
+`
+		_, err := loadFromYAML(t, fakeHome, yamlCfg)
+		assertConfigError(t, err, "destination collision")
+	})
+
+	t.Run("cross-profile collision between distinct sources", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups"
+  mirror_paths: false
+profiles:
+  alpha:
+    sources:
+      - "~/.config/ghostty/config"
+  beta:
+    sources:
+      - "~/.ssh/config"
+`
+		_, err := loadFromYAML(t, fakeHome, yamlCfg)
+		assertConfigError(t, err, "between profiles.alpha")
+	})
+
+	t.Run("cross-profile shared defaults sources allowed", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups"
+  sources:
+    - "~/.gitconfig"
+profiles:
+  alpha:
+    sources:
+      - "~/.zshrc"
+  beta:
+    sources:
+      - "~/.zprofile"
+`
+		if _, err := loadFromYAML(t, fakeHome, yamlCfg); err != nil {
+			t.Fatalf("shared defaults.sources should not trigger collision: %v", err)
+		}
+	})
+}
+
+func TestInvalidGlobValidation(t *testing.T) {
+	fakeHome := t.TempDir()
+
+	tests := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "defaults exclude",
+			yaml: `
+version: 1
+defaults:
+  destination: "~/B"
+  exclude: ["[invalid"]
+profiles:
+  a:
+    sources: ["~/.zshrc"]
+`,
+		},
+		{
+			name: "profile exclude",
+			yaml: `
+version: 1
+profiles:
+  a:
+    destination: "~/B"
+    exclude: ["[invalid"]
+    sources: ["~/.zshrc"]
+`,
+		},
+		{
+			name: "source exclude",
+			yaml: `
+version: 1
+profiles:
+  a:
+    destination: "~/B"
+    sources:
+      - path: "~/.ssh"
+        exclude: ["[invalid"]
+`,
+		},
+		{
+			name: "empty exclude pattern",
+			yaml: `
+version: 1
+profiles:
+  a:
+    destination: "~/B"
+    exclude: ["  "]
+    sources: ["~/.zshrc"]
+`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadFromYAML(t, fakeHome, tc.yaml)
+			assertConfigError(t, err, "exclude")
+		})
+	}
+}
+
+func TestLoadFromDiskAndExampleConfig(t *testing.T) {
+	t.Run("examples/config.yaml loads cleanly", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		t.Setenv("HOME", fakeHome)
+
+		cfg, err := Load(filepath.Join("..", "..", "examples", "config.yaml"))
+		if err != nil {
+			t.Fatalf("Load(examples/config.yaml) unexpected error: %v", err)
+		}
+		wantProfiles := []string{"macos-apps", "shell", "work"}
+		if got := cfg.ProfileNames(); !slices.Equal(got, wantProfiles) {
+			t.Fatalf("ProfileNames() = %v, want %v", got, wantProfiles)
+		}
+	})
+
+	t.Run("missing file wraps os.ErrNotExist in config.Error", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing.yaml")
+		_, err := Load(missing)
+		assertConfigError(t, err, missing)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected os.ErrNotExist in error chain, got %v", err)
+		}
+	})
+
+	t.Run("empty path fails with config.Error", func(t *testing.T) {
+		_, err := Load("  ")
+		assertConfigError(t, err, "cannot be empty")
+	})
+}
