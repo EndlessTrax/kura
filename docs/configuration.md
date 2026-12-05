@@ -97,6 +97,7 @@ Note for `--config`: when passed explicitly on the CLI (`kura -c my.yaml`), rela
 ### Exclude Layering & Glob Behavior
 
 Effective excludes for each source are merged and deduplicated in order:
+
 1. Built-in macOS excludes (when `use_default_excludes: true`): `**/.DS_Store`, `**/._*`, `**/.Spotlight-V100`, `**/.Trashes`, `**/.fseventsd`
 2. `defaults.exclude`
 3. `profiles.<name>.exclude`
