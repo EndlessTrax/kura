@@ -1,0 +1,383 @@
+package backup
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/EndlessTrax/kura/internal/config"
+	"github.com/EndlessTrax/kura/internal/fsutil"
+)
+
+type mockCall struct {
+	kind string
+	src  string
+	dst  string
+}
+
+type mockCopier struct {
+	calls     []mockCall
+	onFile    func(ctx context.Context, src, dst string) (fsutil.CopyMethod, error)
+	onSymlink func(ctx context.Context, src, dst string) error
+}
+
+func (m *mockCopier) CopyFile(ctx context.Context, src, dst string) (fsutil.CopyMethod, error) {
+	m.calls = append(m.calls, mockCall{kind: "file", src: src, dst: dst})
+	if m.onFile != nil {
+		return m.onFile(ctx, src, dst)
+	}
+	return fsutil.CopyMethodClonefile, nil
+}
+
+func (m *mockCopier) CopySymlink(ctx context.Context, src, dst string) error {
+	m.calls = append(m.calls, mockCall{kind: "symlink", src: src, dst: dst})
+	if m.onSymlink != nil {
+		return m.onSymlink(ctx, src, dst)
+	}
+	return nil
+}
+
+func TestRunnerDryRunPerformsZeroWrites(t *testing.T) {
+	home := t.TempDir()
+	destRoot := filepath.Join(home, "Backups")
+
+	plan := &Plan{
+		Profiles: []string{"shell"},
+		Operations: []Operation{
+			{Profile: "shell", SourcePath: filepath.Join(home, ".ssh"), DestPath: filepath.Join(destRoot, ".ssh"), Kind: KindDir, Mode: 0o700},
+			{Profile: "shell", SourcePath: filepath.Join(home, ".ssh", "config"), DestPath: filepath.Join(destRoot, ".ssh", "config"), Kind: KindFile, Mode: 0o600},
+			{Profile: "shell", SourcePath: filepath.Join(home, ".zshrc"), DestPath: filepath.Join(destRoot, ".zshrc"), Kind: KindSymlink, Mode: 0o777},
+		},
+		Skipped: []SkippedEntry{
+			{Profile: "shell", SourcePath: filepath.Join(home, ".DS_Store"), Reason: SkipExcluded},
+		},
+	}
+
+	copier := &mockCopier{}
+	summary, err := NewRunner().Run(context.Background(), plan, copier, RunOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("Run DryRun unexpected error: %v", err)
+	}
+	if !summary.DryRun {
+		t.Fatal("expected summary.DryRun=true")
+	}
+	if len(copier.calls) != 0 {
+		t.Fatalf("expected 0 copier calls during DryRun, got %d", len(copier.calls))
+	}
+	if _, statErr := os.Stat(destRoot); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected destination root not to exist during DryRun, stat err=%v", statErr)
+	}
+	if len(summary.Results) != 3 {
+		t.Fatalf("len(summary.Results) = %d, want 3", len(summary.Results))
+	}
+	for _, res := range summary.Results {
+		if !res.DryRun {
+			t.Fatalf("expected DryRun=true on result %+v", res)
+		}
+	}
+	if len(summary.Profiles) != 1 || summary.Profiles[0].Planned != 3 || summary.Profiles[0].Skipped != 1 {
+		t.Fatalf("unexpected dry-run profile summary: %+v", summary.Profiles)
+	}
+
+	t.Run("DryRun still returns RuntimeError when PlanIssues exist", func(t *testing.T) {
+		planWithIssue := &Plan{
+			Profiles:   []string{"shell"},
+			Operations: plan.Operations,
+			Issues: []PlanIssue{
+				{Profile: "shell", SourcePath: filepath.Join(home, "missing"), Err: os.ErrNotExist},
+			},
+		}
+		summaryIssue, err := NewRunner().Run(context.Background(), planWithIssue, nil, RunOptions{DryRun: true})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", err, err)
+		}
+		if len(summaryIssue.Errors) != 1 || summaryIssue.Profiles[0].Errors != 1 {
+			t.Fatalf("unexpected error summary: %+v", summaryIssue)
+		}
+	})
+}
+
+func TestRunnerMetricsFailFastAndCancellation(t *testing.T) {
+	t.Run("aggregates counts across clonefile, stream, symlink, dirs, and errors", func(t *testing.T) {
+		tmp := t.TempDir()
+		plan := &Plan{
+			Profiles: []string{"alpha", "beta"},
+			Operations: []Operation{
+				{Profile: "alpha", SourcePath: "/src/dir", DestPath: filepath.Join(tmp, "alpha", "dir"), Kind: KindDir, Mode: 0o700},
+				{Profile: "alpha", SourcePath: "/src/cloned", DestPath: filepath.Join(tmp, "alpha", "cloned"), Kind: KindFile},
+				{Profile: "alpha", SourcePath: "/src/streamed", DestPath: filepath.Join(tmp, "alpha", "streamed"), Kind: KindFile},
+				{Profile: "alpha", SourcePath: "/src/link", DestPath: filepath.Join(tmp, "alpha", "link"), Kind: KindSymlink},
+				{Profile: "beta", SourcePath: "/src/fail1", DestPath: filepath.Join(tmp, "beta", "fail1"), Kind: KindFile},
+				{Profile: "beta", SourcePath: "/src/ok2", DestPath: filepath.Join(tmp, "beta", "ok2"), Kind: KindFile},
+			},
+			Skipped: []SkippedEntry{
+				{Profile: "alpha", SourcePath: "/src/.DS_Store", Reason: SkipExcluded},
+			},
+		}
+
+		copier := &mockCopier{
+			onFile: func(_ context.Context, src, _ string) (fsutil.CopyMethod, error) {
+				switch src {
+				case "/src/streamed":
+					return fsutil.CopyMethodStream, nil
+				case "/src/fail1":
+					return "", errors.New("disk write error")
+				default:
+					return fsutil.CopyMethodClonefile, nil
+				}
+			},
+		}
+
+		summary, err := NewRunner().Run(context.Background(), plan, copier, RunOptions{FailFast: false})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) || rtErr.Count != 1 {
+			t.Fatalf("expected *RuntimeError(Count=1), got %T (%v)", err, err)
+		}
+		if summary.Aborted {
+			t.Fatal("expected Aborted=false when FailFast=false")
+		}
+		if len(copier.calls) != 5 {
+			t.Fatalf("expected all 5 file/symlink ops attempted, got %d", len(copier.calls))
+		}
+
+		alpha := summary.Profiles[0]
+		if alpha.Profile != "alpha" || alpha.Planned != 4 || alpha.Copied != 2 || alpha.Cloned != 1 ||
+			alpha.Streamed != 1 || alpha.Symlinks != 1 || alpha.Dirs != 1 || alpha.Skipped != 1 || alpha.Errors != 0 {
+			t.Fatalf("unexpected alpha summary: %+v", alpha)
+		}
+
+		beta := summary.Profiles[1]
+		if beta.Profile != "beta" || beta.Planned != 2 || beta.Copied != 1 || beta.Errors != 1 {
+			t.Fatalf("unexpected beta summary: %+v", beta)
+		}
+	})
+
+	t.Run("FailFast aborts on PlanIssue before executing operations", func(t *testing.T) {
+		tmp := t.TempDir()
+		plan := &Plan{
+			Profiles: []string{"shell"},
+			Issues: []PlanIssue{
+				{Profile: "shell", SourcePath: "/missing", Err: os.ErrNotExist},
+			},
+			Operations: []Operation{
+				{Profile: "shell", SourcePath: "/src/file", DestPath: filepath.Join(tmp, "file"), Kind: KindFile},
+			},
+		}
+		copier := &mockCopier{}
+		summary, err := NewRunner().Run(context.Background(), plan, copier, RunOptions{FailFast: true})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", err, err)
+		}
+		if !summary.Aborted {
+			t.Fatal("expected summary.Aborted=true")
+		}
+		if len(copier.calls) != 0 {
+			t.Fatalf("expected 0 copier calls after FailFast PlanIssue, got %d", len(copier.calls))
+		}
+	})
+
+	t.Run("FailFast aborts on first operation failure", func(t *testing.T) {
+		tmp := t.TempDir()
+		plan := &Plan{
+			Profiles: []string{"shell"},
+			Operations: []Operation{
+				{Profile: "shell", SourcePath: "/src/f1", DestPath: filepath.Join(tmp, "f1"), Kind: KindFile},
+				{Profile: "shell", SourcePath: "/src/f2", DestPath: filepath.Join(tmp, "f2"), Kind: KindFile},
+			},
+		}
+		copier := &mockCopier{
+			onFile: func(_ context.Context, _, _ string) (fsutil.CopyMethod, error) {
+				return "", errors.New("boom")
+			},
+		}
+		summary, err := NewRunner().Run(context.Background(), plan, copier, RunOptions{FailFast: true})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", err, err)
+		}
+		if !summary.Aborted || len(copier.calls) != 1 {
+			t.Fatalf("expected Aborted=true and 1 call, got Aborted=%v calls=%d", summary.Aborted, len(copier.calls))
+		}
+	})
+
+	t.Run("context cancellation returns context.Canceled", func(t *testing.T) {
+		tmp := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		plan := &Plan{
+			Profiles: []string{"shell"},
+			Operations: []Operation{
+				{Profile: "shell", SourcePath: "/src/f1", DestPath: filepath.Join(tmp, "f1"), Kind: KindFile},
+				{Profile: "shell", SourcePath: "/src/f2", DestPath: filepath.Join(tmp, "f2"), Kind: KindFile},
+			},
+		}
+		copier := &mockCopier{
+			onFile: func(_ context.Context, _, _ string) (fsutil.CopyMethod, error) {
+				cancel()
+				return fsutil.CopyMethodClonefile, nil
+			},
+		}
+		summary, err := NewRunner().Run(ctx, plan, copier, RunOptions{})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !summary.Aborted || len(copier.calls) != 1 {
+			t.Fatalf("expected Aborted=true and 1 call, got Aborted=%v calls=%d", summary.Aborted, len(copier.calls))
+		}
+	})
+}
+
+func TestPlannerAndRunnerEndToEndAPFS(t *testing.T) {
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	emptyDir := filepath.Join(home, ".config", "empty-sub")
+	projDir := filepath.Join(home, "proj")
+	targetFile := filepath.Join(home, "shared.txt")
+
+	for _, d := range []string{
+		sshDir,
+		emptyDir,
+		filepath.Join(projDir, "node_modules"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	if err := os.Chmod(sshDir, 0o700); err != nil {
+		t.Fatalf("Chmod sshDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519"), []byte("PRIVATE-KEY"), 0o600); err != nil {
+		t.Fatalf("WriteFile key: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".DS_Store"), []byte("junk"), 0o644); err != nil {
+		t.Fatalf("WriteFile .DS_Store: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "node_modules", "ignored.js"), []byte("ignored"), 0o644); err != nil {
+		t.Fatalf("WriteFile ignored.js: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, ".DS_Store"), []byte("junk"), 0o644); err != nil {
+		t.Fatalf("WriteFile proj .DS_Store: %v", err)
+	}
+	if err := os.WriteFile(targetFile, []byte("followed-content"), 0o644); err != nil {
+		t.Fatalf("WriteFile shared.txt: %v", err)
+	}
+	if err := os.Symlink(targetFile, filepath.Join(projDir, "link.txt")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(projDir, "events.fifo"), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	cfg, err := config.LoadFromReader(strings.NewReader(`
+version: 1
+defaults:
+  destination: "~/Backups"
+  exclude:
+    - "**/node_modules/**"
+profiles:
+  preserve-prof:
+    symlinks: preserve
+    sources:
+      - "~/.ssh"
+      - "~/.config/empty-sub"
+      - "~/proj"
+  follow-prof:
+    destination: "~/BackupsFollow"
+    symlinks: follow
+    sources:
+      - "~/proj/link.txt"
+`), config.LoadOptions{ConfigPath: "e2e.yaml", HomeDir: home})
+	if err != nil {
+		t.Fatalf("LoadFromReader: %v", err)
+	}
+
+	ctx := context.Background()
+	plan, err := NewPlanner().Plan(ctx, cfg, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if len(plan.Issues) != 0 {
+		t.Fatalf("unexpected PlanIssues: %+v", plan.Issues)
+	}
+
+	summary, err := NewRunner().Run(ctx, plan, fsutil.NewDarwinCopier(), RunOptions{})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if summary.HasErrors() {
+		t.Fatalf("unexpected Summary errors: %+v", summary.Errors)
+	}
+
+	// Verify 0700 directory and 0600 key preserved.
+	dstSSH := filepath.Join(home, "Backups", ".ssh")
+	sshInfo, err := os.Lstat(dstSSH)
+	if err != nil {
+		t.Fatalf("Lstat(dstSSH): %v", err)
+	}
+	if sshInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("dstSSH mode = %#o, want 0700", sshInfo.Mode().Perm())
+	}
+	dstKey := filepath.Join(dstSSH, "id_ed25519")
+	keyBytes, err := os.ReadFile(dstKey)
+	if err != nil {
+		t.Fatalf("ReadFile(dstKey): %v", err)
+	}
+	if string(keyBytes) != "PRIVATE-KEY" {
+		t.Fatalf("dstKey content = %q", keyBytes)
+	}
+	keyInfo, err := os.Lstat(dstKey)
+	if err != nil {
+		t.Fatalf("Lstat(dstKey): %v", err)
+	}
+	if keyInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("dstKey mode = %#o, want 0600", keyInfo.Mode().Perm())
+	}
+
+	// Verify empty subdir created.
+	emptyInfo, err := os.Lstat(filepath.Join(home, "Backups", ".config", "empty-sub"))
+	if err != nil || !emptyInfo.IsDir() {
+		t.Fatalf("expected empty-sub directory created, err=%v", err)
+	}
+
+	// Verify symlink preserved in preserve-prof and followed as regular file in follow-prof.
+	dstLink := filepath.Join(home, "Backups", "proj", "link.txt")
+	linkInfo, err := os.Lstat(dstLink)
+	if err != nil || linkInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink at %q, info=%v err=%v", dstLink, linkInfo, err)
+	}
+
+	dstFollowed := filepath.Join(home, "BackupsFollow", "proj", "link.txt")
+	followedInfo, err := os.Lstat(dstFollowed)
+	if err != nil || !followedInfo.Mode().IsRegular() {
+		t.Fatalf("expected regular copied file at %q, info=%v err=%v", dstFollowed, followedInfo, err)
+	}
+	followedBytes, err := os.ReadFile(dstFollowed)
+	if err != nil || string(followedBytes) != "followed-content" {
+		t.Fatalf("followed file content = %q, err=%v", followedBytes, err)
+	}
+
+	// Verify excluded and FIFO entries were not copied.
+	for _, absent := range []string{
+		filepath.Join(home, "Backups", "proj", ".DS_Store"),
+		filepath.Join(home, "Backups", "proj", "node_modules"),
+		filepath.Join(home, "Backups", "proj", "events.fifo"),
+	} {
+		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected %q to be absent, statErr=%v", absent, statErr)
+		}
+	}
+
+	// Verify Cloned > 0 across the run.
+	var totalCloned int
+	for _, ps := range summary.Profiles {
+		totalCloned += ps.Cloned
+	}
+	if totalCloned == 0 {
+		t.Fatalf("expected Cloned > 0 on APFS, got %+v", summary.Profiles)
+	}
+}
