@@ -1,0 +1,53 @@
+name: Bug report
+description: Report a bug or unexpected behavior in kura
+labels:
+  - bug
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Commands run and exact error output or exit code.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: input
+    id: kura-version
+    attributes:
+      label: kura version
+      description: Output of `kura version`
+      placeholder: "kura v0.1.0 (commit: ..., built: ..., go: ..., darwin/arm64)"
+    validations:
+      required: true
+
+  - type: input
+    id: macos-env
+    attributes:
+      label: macOS version & destination filesystem
+      description: e.g., macOS 15.x, APFS / external exFAT / SMB / iCloud Drive
+      placeholder: "macOS 15.x, APFS"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Redacted config snippet
+      description: Relevant sections of `config.yaml` (redact any personal paths or secrets).
+      render: yaml
