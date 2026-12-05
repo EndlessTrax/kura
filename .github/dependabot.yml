@@ -5,6 +5,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    reviewers:
+      - "endlesstrax"
     commit-message:
       prefix: "build(deps)"
     groups:
@@ -19,6 +21,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    reviewers:
+      - "endlesstrax"
     commit-message:
       prefix: "ci(deps)"
     groups:
