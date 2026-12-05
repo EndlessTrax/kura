@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Cross-compile and package macOS binaries
+        id: package
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${TAG#v}"
+          COMMIT="${SHA:0:7}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X main.version=${TAG} -X main.commit=${COMMIT} -X main.date=${DATE}"
+
+          mkdir -p dist/darwin_arm64 dist/darwin_amd64
+
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="$LDFLAGS" -o dist/darwin_arm64/kura .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="$LDFLAGS" -o dist/darwin_amd64/kura .
+
+          cp LICENSE README.md dist/darwin_arm64/
+          cp LICENSE README.md dist/darwin_amd64/
+
+          ARM64_TAR="kura_${VERSION}_darwin_arm64.tar.gz"
+          AMD64_TAR="kura_${VERSION}_darwin_amd64.tar.gz"
+
+          tar -C dist/darwin_arm64 -czf "dist/${ARM64_TAR}" kura LICENSE README.md
+          tar -C dist/darwin_amd64 -czf "dist/${AMD64_TAR}" kura LICENSE README.md
+
+          (cd dist && sha256sum "${ARM64_TAR}" "${AMD64_TAR}" > checksums.txt)
+
+          ARM64_SHA256="$(sha256sum "dist/${ARM64_TAR}" | awk '{print $1}')"
+          AMD64_SHA256="$(sha256sum "dist/${AMD64_TAR}" | awk '{print $1}')"
+
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "arm64_sha256=${ARM64_SHA256}"
+            echo "amd64_sha256=${AMD64_SHA256}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.package.outputs.tag }}
+          VERSION: ${{ steps.package.outputs.version }}
+          PRERELEASE: ${{ steps.package.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          ARM64_TAR="dist/kura_${VERSION}_darwin_arm64.tar.gz"
+          AMD64_TAR="dist/kura_${VERSION}_darwin_amd64.tar.gz"
+          CHECKSUMS="dist/checksums.txt"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARM64_TAR" "$AMD64_TAR" "$CHECKSUMS" --clobber
+          else
+            EXTRA_ARGS=()
+            if [[ "$PRERELEASE" == "true" ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "$ARM64_TAR" "$AMD64_TAR" "$CHECKSUMS" \
+              --title "$TAG" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+      - name: Checkout EndlessTrax/homebrew-tap
+        if: steps.package.outputs.prerelease != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: EndlessTrax/homebrew-tap
+          ref: main
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: true
+
+      - name: Open Homebrew tap pull request
+        if: steps.package.outputs.prerelease != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ steps.package.outputs.tag }}
+          VERSION: ${{ steps.package.outputs.version }}
+          ARM64_SHA256: ${{ steps.package.outputs.arm64_sha256 }}
+          AMD64_SHA256: ${{ steps.package.outputs.amd64_sha256 }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p tap/Formula
+          cat <<EOF > tap/Formula/kura.rb
+          class Kura < Formula
+            desc "Declarative macOS-native backup CLI for dotfiles and configs"
+            homepage "https://github.com/EndlessTrax/kura"
+            version "${VERSION}"
+            license "MIT"
+
+            depends_on :macos
+
+            on_arm do
+              url "https://github.com/EndlessTrax/kura/releases/download/v${VERSION}/kura_${VERSION}_darwin_arm64.tar.gz"
+              sha256 "${ARM64_SHA256}"
+            end
+
+            on_intel do
+              url "https://github.com/EndlessTrax/kura/releases/download/v${VERSION}/kura_${VERSION}_darwin_amd64.tar.gz"
+              sha256 "${AMD64_SHA256}"
+            end
+
+            def install
+              bin.install "kura"
+              generate_completions_from_executable(bin/"kura", "completion")
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/kura version")
+            end
+          end
+          EOF
+
+          cd tap
+          if git diff --quiet Formula/kura.rb && [[ -z "$(git status --porcelain Formula/kura.rb)" ]]; then
+            echo "Formula/kura.rb is already up to date"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          BRANCH="chore/kura-${TAG}"
+          git fetch origin "$BRANCH" >/dev/null 2>&1 || true
+          git checkout -B "$BRANCH"
+          git add Formula/kura.rb
+          git commit -m "chore(kura): update formula to ${TAG}"
+
+          if git show-ref --verify --quiet "refs/remotes/origin/${BRANCH}"; then
+            git push --force-with-lease origin "$BRANCH"
+          else
+            git push origin "$BRANCH"
+          fi
+
+          PR_BODY_FILE="$(mktemp)"
+          cat <<EOF > "$PR_BODY_FILE"
+          Automated formula update for \`EndlessTrax/kura\` \`${TAG}\`.
+
+          - **Release:** https://github.com/EndlessTrax/kura/releases/tag/${TAG}
+          - **darwin/arm64 SHA256:** \`${ARM64_SHA256}\`
+          - **darwin/amd64 SHA256:** \`${AMD64_SHA256}\`
+          EOF
+
+          OPEN_PRS="$(gh pr list --repo EndlessTrax/homebrew-tap --head "$BRANCH" --state open --json number --jq 'length')"
+          if [[ "$OPEN_PRS" == "0" ]]; then
+            gh pr create \
+              --repo EndlessTrax/homebrew-tap \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(kura): update formula to ${TAG}" \
+              --body-file "$PR_BODY_FILE"
+          else
+            echo "Open PR already exists for ${BRANCH}; updated branch in place."
+          fi
+          rm -f "$PR_BODY_FILE"
