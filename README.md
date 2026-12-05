@@ -93,7 +93,7 @@ kura backup -p shell -p macos-apps
 
 ## Configuration
 
-Default path: `${XDG_CONFIG_HOME:-$HOME/.config}/kura/config.yaml`. See [examples/config.yaml](./examples/config.yaml) for a complete example:
+Default path: `${XDG_CONFIG_HOME:-$HOME/.config}/kura/config.yaml`. See [examples/config.yaml](./examples/config.yaml) for a starter file and [docs/configuration.md](./docs/configuration.md) for the complete schema and `--json` output reference:
 
 ```yaml
 version: 1
@@ -146,13 +146,18 @@ If `kura` hits `EPERM` or `EACCES` on a TCC-protected path, it wraps the error w
 
 ---
 
-## Roadmap & Design
+## Documentation & Roadmap
+
+- [Architecture & Design Decisions](./docs/architecture.md) — package layout, APFS copy pipeline, strict YAML guarantees, and design trade-offs
+- [Configuration & JSON Reference](./docs/configuration.md) — full schema, path expansion/mapping rules, overrides, and `--json` schemas
+- [Security Policy](./SECURITY.md) — vulnerability reporting and filesystem security guarantees
+- [Contributing Guide](./CONTRIBUTING.md) — local macOS verification, signed Conventional Commits, and PR expectations
+
+### Roadmap
 
 - **v0.1 (Current):** `backup`, `list`, `validate`, `init`, `completion`, `version`
 - **v0.2 (Planned):** `diff`, `doctor`, optional `delete_extraneous` sync, post-backup hooks
 - **v0.3+ (Planned):** `restore` (with safety snapshots), APFS `clonefile` snapshots, `kura schedule` (`launchd`)
-
-See [docs/macos-dotfile-backup-design.md](./docs/macos-dotfile-backup-design.md) for the full architecture and design rationale.
 
 ---
 
