@@ -1,0 +1,42 @@
+# Example kura configuration (schema v1)
+# Default location: ${XDG_CONFIG_HOME:-$HOME/.config}/kura/config.yaml
+version: 1
+
+defaults:
+  destination: "~/Backups/dotfiles"
+  mirror_paths: true          # Preserve $HOME-relative directory layout (recommended)
+  symlinks: preserve          # preserve | follow
+  use_default_excludes: true  # Skip .DS_Store, ._*, .Spotlight-V100, .Trashes, .fseventsd
+  exclude:
+    - "**/.git/**"
+    - "**/node_modules/**"
+    - "**/*.log"
+  sources:
+    - "~/.gitconfig"
+    - "~/.zshrc"
+    - "~/.zprofile"
+
+profiles:
+  shell:
+    sources:
+      - "~/.config/starship.toml"
+      - "~/.config/ghostty"
+      - path: "~/.ssh"
+        exclude:
+          - "**/known_hosts.old"
+
+  macos-apps:
+    destination: "~/Library/Mobile Documents/com~apple~CloudDocs/Backups/macos-apps"
+    sources:
+      - "~/Library/Application Support/Code/User/settings.json"
+      - "~/Library/Application Support/Code/User/keybindings.json"
+      - path: "~/.Brewfile"
+        dest: "homebrew/Brewfile"  # Optional explicit relative target inside destination
+
+  work:
+    inherit_defaults: false   # Opt out of defaults.sources (inherits defaults.destination if omitted)
+    symlinks: follow          # Optional per-profile override (default: preserve)
+    destination: "/Volumes/WorkBackup/dotfiles"
+    sources:
+      - "~/.aws/config"
+      - "~/.kube/config"
