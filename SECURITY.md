@@ -14,7 +14,7 @@ Please **do not** open a public GitHub issue for security vulnerabilities.
 
 Report security issues privately via GitHub Security Advisories:
 
-- **Report URL:** https://github.com/EndlessTrax/kura/security/advisories/new
+- **Report URL:** <https://github.com/EndlessTrax/kura/security/advisories/new>
 
 Include as much detail as possible: affected `kura version`, macOS version, steps to reproduce, and potential impact.
 
