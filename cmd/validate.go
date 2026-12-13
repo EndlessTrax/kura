@@ -25,7 +25,9 @@ func newValidateCmd(state *appState) *cobra.Command {
 				return err
 			}
 
-			plan, err := backup.NewPlanner().Plan(cmd.Context(), cfg, nil)
+			plan, err := backup.NewPlanner().PlanWithOptions(cmd.Context(), cfg, backup.PlanOptions{
+				DeleteMode: backup.DeleteModeDisable,
+			})
 			if err != nil {
 				return err
 			}

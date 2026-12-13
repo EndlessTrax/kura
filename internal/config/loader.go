@@ -21,12 +21,13 @@ type LoadOptions struct {
 }
 
 type resolvedInputSource struct {
-	rawPath      string
-	sourcePath   string
-	sourceKey    string
-	explicitDest string
-	excludes     []string
-	fromDefaults bool
+	rawPath          string
+	sourcePath       string
+	sourceKey        string
+	explicitDest     string
+	excludes         []string
+	deleteExtraneous *bool
+	fromDefaults     bool
 }
 
 type resolvedDefaults struct {
@@ -34,6 +35,7 @@ type resolvedDefaults struct {
 	mirrorPaths        bool
 	symlinks           SymlinkMode
 	useDefaultExcludes bool
+	deleteExtraneous   bool
 	excludes           []string
 	sources            []resolvedInputSource
 }
@@ -202,6 +204,7 @@ func resolveDefaults(d *DefaultsConfig, home string) (*resolvedDefaults, error) 
 		mirrorPaths:        boolOrDefault(d.MirrorPaths, true),
 		symlinks:           symlinks,
 		useDefaultExcludes: boolOrDefault(d.UseDefaultExcludes, true),
+		deleteExtraneous:   boolOrDefault(d.DeleteExtraneous, false),
 		excludes:           slices.Clone(d.Exclude),
 		sources:            sources,
 	}, nil
@@ -217,6 +220,7 @@ func resolveProfile(
 	inheritDefaults := boolOrDefault(p.InheritDefaults, true)
 	mirrorPaths := boolOrDefault(p.MirrorPaths, defs.mirrorPaths)
 	useDefaultExcludes := boolOrDefault(p.UseDefaultExcludes, defs.useDefaultExcludes)
+	deleteExtraneous := boolOrDefault(p.DeleteExtraneous, defs.deleteExtraneous)
 
 	symlinks := p.Symlinks
 	if symlinks == "" {
@@ -268,12 +272,13 @@ func resolveProfile(
 		}
 
 		resolved := ResolvedSource{
-			RawPath:      src.rawPath,
-			SourcePath:   src.sourcePath,
-			DestPath:     destPath,
-			ExplicitDest: src.explicitDest,
-			Excludes:     mergeExcludes(profileExcludes, src.excludes),
-			FromDefaults: src.fromDefaults,
+			RawPath:          src.rawPath,
+			SourcePath:       src.sourcePath,
+			DestPath:         destPath,
+			ExplicitDest:     src.explicitDest,
+			Excludes:         mergeExcludes(profileExcludes, src.excludes),
+			DeleteExtraneous: boolOrDefault(src.deleteExtraneous, deleteExtraneous),
+			FromDefaults:     src.fromDefaults,
 		}
 
 		dKey := destKey(destPath)
@@ -308,6 +313,7 @@ func resolveProfile(
 		Symlinks:           symlinks,
 		UseDefaultExcludes: useDefaultExcludes,
 		InheritDefaults:    inheritDefaults,
+		DeleteExtraneous:   deleteExtraneous,
 		Excludes:           profileExcludes,
 		Sources:            resolvedSources,
 	}, nil
@@ -371,13 +377,20 @@ func resolveSourceEntries(scope string, entries SourceList, home string, fromDef
 		}
 		seen[sKey] = entry.Path
 
+		var deleteExtraneous *bool
+		if entry.DeleteExtraneous != nil {
+			v := *entry.DeleteExtraneous
+			deleteExtraneous = &v
+		}
+
 		out = append(out, resolvedInputSource{
-			rawPath:      entry.Path,
-			sourcePath:   srcPath,
-			sourceKey:    sKey,
-			explicitDest: explicitDest,
-			excludes:     slices.Clone(entry.Exclude),
-			fromDefaults: fromDefaults,
+			rawPath:          entry.Path,
+			sourcePath:       srcPath,
+			sourceKey:        sKey,
+			explicitDest:     explicitDest,
+			excludes:         slices.Clone(entry.Exclude),
+			deleteExtraneous: deleteExtraneous,
+			fromDefaults:     fromDefaults,
 		})
 	}
 

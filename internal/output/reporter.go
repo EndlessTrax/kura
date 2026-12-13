@@ -134,6 +134,7 @@ type jsonProfileSummary struct {
 	Streamed int    `json:"streamed"`
 	Symlinks int    `json:"symlinks"`
 	Dirs     int    `json:"dirs"`
+	Deleted  int    `json:"deleted"`
 	Skipped  int    `json:"skipped"`
 	Errors   int    `json:"errors"`
 }
@@ -145,6 +146,7 @@ type jsonBackupTotals struct {
 	Streamed int `json:"streamed"`
 	Symlinks int `json:"symlinks"`
 	Dirs     int `json:"dirs"`
+	Deleted  int `json:"deleted"`
 	Skipped  int `json:"skipped"`
 	Errors   int `json:"errors"`
 }
@@ -159,6 +161,14 @@ type jsonOperationResult struct {
 	Error      string `json:"error,omitempty"`
 }
 
+type jsonDeleteResult struct {
+	Profile  string `json:"profile"`
+	Kind     string `json:"kind"`
+	DestPath string `json:"dest_path"`
+	DryRun   bool   `json:"dry_run,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 type jsonSkippedEntry struct {
 	Profile    string `json:"profile"`
 	SourcePath string `json:"source_path"`
@@ -169,19 +179,20 @@ type jsonSkippedEntry struct {
 
 type jsonOperationError struct {
 	Profile    string `json:"profile"`
-	SourcePath string `json:"source_path"`
+	SourcePath string `json:"source_path,omitempty"`
 	DestPath   string `json:"dest_path,omitempty"`
 	Error      string `json:"error"`
 }
 
 type jsonBackupSummary struct {
-	DryRun   bool                  `json:"dry_run"`
-	Aborted  bool                  `json:"aborted"`
-	Profiles []jsonProfileSummary  `json:"profiles"`
-	Totals   jsonBackupTotals      `json:"totals"`
-	Results  []jsonOperationResult `json:"results,omitempty"`
-	Skipped  []jsonSkippedEntry    `json:"skipped,omitempty"`
-	Errors   []jsonOperationError  `json:"errors,omitempty"`
+	DryRun    bool                  `json:"dry_run"`
+	Aborted   bool                  `json:"aborted"`
+	Profiles  []jsonProfileSummary  `json:"profiles"`
+	Totals    jsonBackupTotals      `json:"totals"`
+	Results   []jsonOperationResult `json:"results,omitempty"`
+	Deletions []jsonDeleteResult    `json:"deletions,omitempty"`
+	Skipped   []jsonSkippedEntry    `json:"skipped,omitempty"`
+	Errors    []jsonOperationError  `json:"errors,omitempty"`
 }
 
 func (r *Reporter) printBackupSummaryJSON(summary *backup.Summary) error {
@@ -192,13 +203,25 @@ func (r *Reporter) printBackupSummaryJSON(summary *backup.Summary) error {
 	}
 
 	for _, ps := range summary.Profiles {
-		payload.Profiles = append(payload.Profiles, jsonProfileSummary(ps))
+		payload.Profiles = append(payload.Profiles, jsonProfileSummary{
+			Profile:  ps.Profile,
+			Planned:  ps.Planned,
+			Copied:   ps.Copied,
+			Cloned:   ps.Cloned,
+			Streamed: ps.Streamed,
+			Symlinks: ps.Symlinks,
+			Dirs:     ps.Dirs,
+			Deleted:  ps.Deleted,
+			Skipped:  ps.Skipped,
+			Errors:   ps.Errors,
+		})
 		payload.Totals.Planned += ps.Planned
 		payload.Totals.Copied += ps.Copied
 		payload.Totals.Cloned += ps.Cloned
 		payload.Totals.Streamed += ps.Streamed
 		payload.Totals.Symlinks += ps.Symlinks
 		payload.Totals.Dirs += ps.Dirs
+		payload.Totals.Deleted += ps.Deleted
 		payload.Totals.Skipped += ps.Skipped
 		payload.Totals.Errors += ps.Errors
 	}
@@ -218,6 +241,22 @@ func (r *Reporter) printBackupSummaryJSON(summary *backup.Summary) error {
 				item.Error = res.Err.Error()
 			}
 			payload.Results = append(payload.Results, item)
+		}
+
+		if len(summary.DeleteResults) > 0 {
+			payload.Deletions = make([]jsonDeleteResult, 0, len(summary.DeleteResults))
+			for _, dres := range summary.DeleteResults {
+				item := jsonDeleteResult{
+					Profile:  dres.Operation.Profile,
+					Kind:     string(dres.Operation.Kind),
+					DestPath: dres.Operation.DestPath,
+					DryRun:   dres.DryRun,
+				}
+				if dres.Err != nil {
+					item.Error = dres.Err.Error()
+				}
+				payload.Deletions = append(payload.Deletions, item)
+			}
 		}
 	}
 
@@ -263,6 +302,18 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 			}
 		}
 
+		for _, dres := range summary.DeleteResults {
+			tag := "delete:" + string(dres.Operation.Kind)
+			if dres.DryRun {
+				tag = "dry-run delete:" + string(dres.Operation.Kind)
+			} else if dres.Err != nil {
+				tag = "delete-error:" + string(dres.Operation.Kind)
+			}
+			if _, err := fmt.Fprintf(r.out, "  [%s] (%s) %s\n", tag, dres.Operation.Profile, dres.Operation.DestPath); err != nil {
+				return err
+			}
+		}
+
 		if r.opts.Verbose {
 			for _, sk := range summary.Skipped {
 				if _, err := fmt.Fprintf(r.out, "  [skip:%s] (%s) %s (%s)\n", sk.Reason, sk.Profile, sk.SourcePath, sk.Detail); err != nil {
@@ -276,11 +327,13 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 		var totals backup.ProfileSummary
 		for _, ps := range summary.Profiles {
 			totals.Planned += ps.Planned
+			totals.PlannedDeletes += ps.PlannedDeletes
 			totals.Copied += ps.Copied
 			totals.Cloned += ps.Cloned
 			totals.Streamed += ps.Streamed
 			totals.Symlinks += ps.Symlinks
 			totals.Dirs += ps.Dirs
+			totals.Deleted += ps.Deleted
 			totals.Skipped += ps.Skipped
 			totals.Errors += ps.Errors
 
@@ -296,7 +349,11 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 
 	for _, opErr := range summary.Errors {
 		prefix := colorize("error", ansiRed, r.errColor)
-		if _, err := fmt.Fprintf(r.errOut, "%s (%s): %s: %v\n", prefix, opErr.Profile, opErr.SourcePath, opErr.Err); err != nil {
+		target := opErr.SourcePath
+		if target == "" {
+			target = opErr.DestPath
+		}
+		if _, err := fmt.Fprintf(r.errOut, "%s (%s): %s: %v\n", prefix, opErr.Profile, target, opErr.Err); err != nil {
 			return err
 		}
 	}
@@ -307,6 +364,14 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 func (r *Reporter) printProfileSummaryLine(dryRun bool, ps backup.ProfileSummary) error {
 	if dryRun {
 		tag := colorize("[dry-run]", ansiCyan, r.color)
+		if ps.PlannedDeletes > 0 {
+			_, err := fmt.Fprintf(
+				r.out,
+				"%s profile %s: planned=%d, planned_deletes=%d, skipped=%d, errors=%d\n",
+				tag, ps.Profile, ps.Planned, ps.PlannedDeletes, ps.Skipped, ps.Errors,
+			)
+			return err
+		}
 		_, err := fmt.Fprintf(
 			r.out,
 			"%s profile %s: planned=%d, skipped=%d, errors=%d\n",
@@ -317,8 +382,8 @@ func (r *Reporter) printProfileSummaryLine(dryRun bool, ps backup.ProfileSummary
 
 	_, err := fmt.Fprintf(
 		r.out,
-		"profile %s: copied=%d (clonefile=%d, stream=%d), symlinks=%d, dirs=%d, skipped=%d, errors=%d\n",
-		ps.Profile, ps.Copied, ps.Cloned, ps.Streamed, ps.Symlinks, ps.Dirs, ps.Skipped, ps.Errors,
+		"profile %s: copied=%d (clonefile=%d, stream=%d), symlinks=%d, dirs=%d, deleted=%d, skipped=%d, errors=%d\n",
+		ps.Profile, ps.Copied, ps.Cloned, ps.Streamed, ps.Symlinks, ps.Dirs, ps.Deleted, ps.Skipped, ps.Errors,
 	)
 	return err
 }
@@ -332,6 +397,14 @@ func (r *Reporter) printTotalSummaryLine(dryRun, aborted bool, totals backup.Pro
 	}
 
 	if dryRun {
+		if totals.PlannedDeletes > 0 {
+			_, err := fmt.Fprintf(
+				r.out,
+				"total (%s, dry-run): planned=%d, planned_deletes=%d, skipped=%d, errors=%d\n",
+				status, totals.Planned, totals.PlannedDeletes, totals.Skipped, totals.Errors,
+			)
+			return err
+		}
 		_, err := fmt.Fprintf(
 			r.out,
 			"total (%s, dry-run): planned=%d, skipped=%d, errors=%d\n",
@@ -342,8 +415,8 @@ func (r *Reporter) printTotalSummaryLine(dryRun, aborted bool, totals backup.Pro
 
 	_, err := fmt.Fprintf(
 		r.out,
-		"total (%s): copied=%d (clonefile=%d, stream=%d), symlinks=%d, dirs=%d, skipped=%d, errors=%d\n",
-		status, totals.Copied, totals.Cloned, totals.Streamed, totals.Symlinks, totals.Dirs, totals.Skipped, totals.Errors,
+		"total (%s): copied=%d (clonefile=%d, stream=%d), symlinks=%d, dirs=%d, deleted=%d, skipped=%d, errors=%d\n",
+		status, totals.Copied, totals.Cloned, totals.Streamed, totals.Symlinks, totals.Dirs, totals.Deleted, totals.Skipped, totals.Errors,
 	)
 	return err
 }
@@ -357,12 +430,13 @@ func (r *Reporter) PrintProfileList(cfg *config.ResolvedConfig) error {
 	names := cfg.ProfileNames()
 	if r.opts.JSON {
 		type jsonProfileItem struct {
-			Name            string `json:"name"`
-			Destination     string `json:"destination"`
-			Sources         int    `json:"sources"`
-			MirrorPaths     bool   `json:"mirror_paths"`
-			Symlinks        string `json:"symlinks"`
-			InheritDefaults bool   `json:"inherit_defaults"`
+			Name             string `json:"name"`
+			Destination      string `json:"destination"`
+			Sources          int    `json:"sources"`
+			MirrorPaths      bool   `json:"mirror_paths"`
+			Symlinks         string `json:"symlinks"`
+			InheritDefaults  bool   `json:"inherit_defaults"`
+			DeleteExtraneous bool   `json:"delete_extraneous"`
 		}
 		payload := struct {
 			ConfigPath string            `json:"config_path"`
@@ -374,12 +448,13 @@ func (r *Reporter) PrintProfileList(cfg *config.ResolvedConfig) error {
 		for _, name := range names {
 			p := cfg.Profiles[name]
 			payload.Profiles = append(payload.Profiles, jsonProfileItem{
-				Name:            p.Name,
-				Destination:     p.Destination,
-				Sources:         len(p.Sources),
-				MirrorPaths:     p.MirrorPaths,
-				Symlinks:        string(p.Symlinks),
-				InheritDefaults: p.InheritDefaults,
+				Name:             p.Name,
+				Destination:      p.Destination,
+				Sources:          len(p.Sources),
+				MirrorPaths:      p.MirrorPaths,
+				Symlinks:         string(p.Symlinks),
+				InheritDefaults:  p.InheritDefaults,
+				DeleteExtraneous: p.DeleteExtraneous,
 			})
 		}
 		return r.writeJSON(payload)

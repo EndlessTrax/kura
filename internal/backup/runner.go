@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 
 	"github.com/EndlessTrax/kura/internal/fsutil"
 	"github.com/EndlessTrax/kura/internal/macos"
@@ -49,6 +50,13 @@ type OperationResult struct {
 	Err       error
 }
 
+// DeleteResult records the outcome of a single planned extraneous deletion.
+type DeleteResult struct {
+	Operation DeleteOperation
+	DryRun    bool
+	Err       error
+}
+
 // OperationError records a failed operation or planning issue for reporting.
 type OperationError struct {
 	Profile    string
@@ -59,25 +67,28 @@ type OperationError struct {
 
 // ProfileSummary aggregates counts for a single profile in a run.
 type ProfileSummary struct {
-	Profile  string
-	Planned  int
-	Copied   int
-	Cloned   int
-	Streamed int
-	Symlinks int
-	Dirs     int
-	Skipped  int
-	Errors   int
+	Profile        string
+	Planned        int
+	PlannedDeletes int
+	Copied         int
+	Cloned         int
+	Streamed       int
+	Symlinks       int
+	Dirs           int
+	Deleted        int
+	Skipped        int
+	Errors         int
 }
 
 // Summary holds complete execution metrics, per-profile breakdowns, skips, and errors.
 type Summary struct {
-	DryRun   bool
-	Aborted  bool
-	Profiles []ProfileSummary
-	Results  []OperationResult
-	Skipped  []SkippedEntry
-	Errors   []OperationError
+	DryRun        bool
+	Aborted       bool
+	Profiles      []ProfileSummary
+	Results       []OperationResult
+	DeleteResults []DeleteResult
+	Skipped       []SkippedEntry
+	Errors        []OperationError
 }
 
 // HasErrors reports whether any runtime errors or planning issues were recorded.
@@ -183,6 +194,63 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		})
 	}
 
+	for _, del := range plan.Deletions {
+		if err := ctx.Err(); err != nil {
+			summary.Aborted = true
+			summary.Profiles = stats.finalize()
+			return summary, err
+		}
+
+		ps := stats.ensure(del.Profile)
+		ps.Planned++
+		ps.PlannedDeletes++
+
+		if opts.DryRun {
+			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
+				Operation: del,
+				DryRun:    true,
+			})
+			continue
+		}
+
+		removed, delErr := removeExtraneous(del.DestPath)
+		if delErr != nil {
+			if errors.Is(delErr, context.Canceled) || errors.Is(delErr, context.DeadlineExceeded) {
+				summary.Aborted = true
+				summary.Profiles = stats.finalize()
+				return summary, delErr
+			}
+
+			delErr = macos.AnnotateTCCError(del.DestPath, delErr)
+			ps.Errors++
+			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
+				Operation: del,
+				Err:       delErr,
+			})
+			summary.Errors = append(summary.Errors, OperationError{
+				Profile:  del.Profile,
+				DestPath: del.DestPath,
+				Err:      delErr,
+			})
+			if opts.FailFast {
+				summary.Aborted = true
+				summary.Profiles = stats.finalize()
+				return summary, &RuntimeError{
+					Count: len(summary.Errors),
+					Err:   delErr,
+				}
+			}
+			continue
+		}
+
+		if removed {
+			ps.Deleted++
+			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
+				Operation: del,
+			})
+		}
+	}
+
 	summary.Profiles = stats.finalize()
 	if summary.HasErrors() {
 		return summary, &RuntimeError{
@@ -192,6 +260,37 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	}
 
 	return summary, nil
+}
+
+func removeExtraneous(path string) (bool, error) {
+	err := os.Remove(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) {
+		parent := filepath.Dir(path)
+		parentInfo, statErr := os.Lstat(parent)
+		if statErr == nil && parentInfo.IsDir() && parentInfo.Mode().Perm()&0o200 == 0 {
+			origPerm := parentInfo.Mode().Perm()
+			if chErr := os.Chmod(parent, origPerm|0o200); chErr == nil {
+				retryErr := os.Remove(path)
+				_ = os.Chmod(parent, origPerm)
+				if retryErr == nil {
+					return true, nil
+				}
+				if errors.Is(retryErr, os.ErrNotExist) {
+					return false, nil
+				}
+				err = retryErr
+			}
+		}
+	}
+
+	return false, fmt.Errorf("delete extraneous %q: %w", path, err)
 }
 
 func executeOperation(ctx context.Context, op Operation, copier fsutil.Copier) (fsutil.CopyMethod, error) {

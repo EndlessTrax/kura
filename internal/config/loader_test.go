@@ -618,3 +618,120 @@ func TestLoadFromDiskAndExampleConfig(t *testing.T) {
 		assertConfigError(t, err, "cannot be empty")
 	})
 }
+
+func TestDeleteExtraneousInheritanceAndValidation(t *testing.T) {
+	fakeHome := t.TempDir()
+
+	t.Run("defaults false and cascades across defaults, profile, and source", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups"
+  delete_extraneous: true
+  sources:
+    - "~/.ssh"
+    - path: "~/.config/nvim"
+      delete_extraneous: false
+profiles:
+  inherit_all:
+    sources:
+      - "~/.config/ghostty"
+      - path: "~/.config/alacritty"
+        delete_extraneous: null
+  profile_false:
+    delete_extraneous: false
+    sources:
+      - "~/.config/tmux"
+      - path: "~/.config/wezterm"
+        delete_extraneous: true
+  no_inherit_defaults_sources:
+    inherit_defaults: false
+    sources:
+      - "~/.config/kitty"
+`
+		cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+		if err != nil {
+			t.Fatalf("LoadFromReader unexpected error: %v", err)
+		}
+
+		pInherit := cfg.Profiles["inherit_all"]
+		if !pInherit.DeleteExtraneous {
+			t.Fatalf("expected inherit_all.DeleteExtraneous=true")
+		}
+		if !pInherit.Sources[0].DeleteExtraneous {
+			t.Fatalf("expected inherited ~/.ssh DeleteExtraneous=true")
+		}
+		if pInherit.Sources[1].DeleteExtraneous {
+			t.Fatalf("expected inherited ~/.config/nvim DeleteExtraneous=false override")
+		}
+		if !pInherit.Sources[2].DeleteExtraneous || !pInherit.Sources[3].DeleteExtraneous {
+			t.Fatalf("expected profile sources to inherit DeleteExtraneous=true: %+v", pInherit.Sources)
+		}
+
+		pFalse := cfg.Profiles["profile_false"]
+		if pFalse.DeleteExtraneous {
+			t.Fatalf("expected profile_false.DeleteExtraneous=false")
+		}
+		if pFalse.Sources[0].DeleteExtraneous || pFalse.Sources[1].DeleteExtraneous || pFalse.Sources[2].DeleteExtraneous {
+			t.Fatalf("expected profile_false sources 0..2 to be false: %+v", pFalse.Sources)
+		}
+		if !pFalse.Sources[3].DeleteExtraneous {
+			t.Fatalf("expected wezterm source override DeleteExtraneous=true")
+		}
+
+		pNoInherit := cfg.Profiles["no_inherit_defaults_sources"]
+		if !pNoInherit.DeleteExtraneous || !pNoInherit.Sources[0].DeleteExtraneous {
+			t.Fatalf("expected inherit_defaults: false to still inherit defaults.delete_extraneous=true")
+		}
+	})
+
+	t.Run("profile overrides inherited default source delete_extraneous in place", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups"
+  sources:
+    - path: "~/.ssh"
+      delete_extraneous: true
+profiles:
+  safe:
+    sources:
+      - path: "~/.ssh"
+        delete_extraneous: false
+`
+		cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+		if err != nil {
+			t.Fatalf("LoadFromReader unexpected error: %v", err)
+		}
+		safe := cfg.Profiles["safe"]
+		if len(safe.Sources) != 1 || safe.Sources[0].DeleteExtraneous {
+			t.Fatalf("expected overridden source DeleteExtraneous=false, got %+v", safe.Sources)
+		}
+	})
+
+	t.Run("default delete_extraneous is false when omitted", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+profiles:
+  shell:
+    destination: "~/Backups"
+    sources: ["~/.ssh"]
+`
+		cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+		if err != nil {
+			t.Fatalf("LoadFromReader unexpected error: %v", err)
+		}
+		shell := cfg.Profiles["shell"]
+		if shell.DeleteExtraneous || shell.Sources[0].DeleteExtraneous {
+			t.Fatalf("expected DeleteExtraneous=false by default, got profile=%v source=%v", shell.DeleteExtraneous, shell.Sources[0].DeleteExtraneous)
+		}
+	})
+
+	t.Run("non-boolean delete_extraneous in source entry rejected with line and column", func(t *testing.T) {
+		for _, val := range []string{`"true"`, `1`, `[]`} {
+			yamlCfg := "version: 1\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources:\n      - path: \"~/.ssh\"\n        delete_extraneous: " + val + "\n"
+			_, err := loadFromYAML(t, fakeHome, yamlCfg)
+			assertConfigError(t, err, "line 7, column 28: source entry \"delete_extraneous\" must be a boolean")
+		}
+	})
+}

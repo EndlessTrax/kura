@@ -381,3 +381,186 @@ profiles:
 		t.Fatalf("expected Cloned > 0 on APFS, got %+v", summary.Profiles)
 	}
 }
+
+func TestRunnerDeleteExtraneous(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("deletes extraneous files, symlinks, and read-only nested dirs", func(t *testing.T) {
+		home := t.TempDir()
+		srcDir := filepath.Join(home, "cfg_dir")
+		outside := filepath.Join(home, "outside")
+		dstDir := filepath.Join(home, "Backups", "cfg_dir")
+		staleSub := filepath.Join(dstDir, "stale_dir")
+
+		for _, d := range []string{srcDir, outside, staleSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "keep.txt"), []byte("keep"), 0o400); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "keep_outside.txt"), []byte("safe"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dstDir, "keep.txt"), []byte("keep"), 0o400); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dstDir, "stale_ro.txt"), []byte("stale"), 0o400); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(staleSub, "leaf.txt"), []byte("leaf"), 0o400); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dstDir, "stale_link")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		// Make stale_dir read-only (0555) so removeExtraneous exercises parent u+w fallback.
+		if err := os.Chmod(staleSub, 0o555); err != nil {
+			t.Fatalf("Chmod staleSub: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(staleSub, 0o755) })
+
+		cfg, err := config.LoadFromReader(strings.NewReader(`
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: true
+    sources: ["~/cfg_dir"]
+`), config.LoadOptions{ConfigPath: "del.yaml", HomeDir: home})
+		if err != nil {
+			t.Fatalf("LoadFromReader: %v", err)
+		}
+
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if len(plan.Deletions) != 4 {
+			t.Fatalf("expected 4 planned deletions, got %+v", plan.Deletions)
+		}
+
+		// Dry-run removes nothing.
+		drySummary, err := NewRunner().Run(ctx, plan, nil, RunOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("DryRun: %v", err)
+		}
+		if len(drySummary.DeleteResults) != 4 || drySummary.Profiles[0].PlannedDeletes != 4 || drySummary.Profiles[0].Deleted != 0 {
+			t.Fatalf("unexpected dry-run delete summary: %+v", drySummary)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dstDir, "stale_ro.txt")); statErr != nil {
+			t.Fatalf("dry-run should not remove files, err=%v", statErr)
+		}
+
+		// Real run deletes all 4 extraneous items.
+		summary, err := NewRunner().Run(ctx, plan, fsutil.NewDarwinCopier(), RunOptions{})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if summary.Profiles[0].Deleted != 4 || len(summary.DeleteResults) != 4 {
+			t.Fatalf("expected 4 deletions, got profile=%+v results=%+v", summary.Profiles[0], summary.DeleteResults)
+		}
+
+		for _, removed := range []string{
+			filepath.Join(dstDir, "stale_ro.txt"),
+			staleSub,
+			filepath.Join(dstDir, "stale_link"),
+		} {
+			if _, statErr := os.Lstat(removed); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("expected %q removed, statErr=%v", removed, statErr)
+			}
+		}
+		if _, statErr := os.Stat(filepath.Join(outside, "keep_outside.txt")); statErr != nil {
+			t.Fatalf("external symlink target should be untouched, err=%v", statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(dstDir, "keep.txt")); statErr != nil {
+			t.Fatalf("keep.txt should remain intact, err=%v", statErr)
+		}
+	})
+
+	t.Run("removeExtraneous restores 0500 mode on retained read-only parent", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "ro-parent")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		target := filepath.Join(dir, "stale.txt")
+		if err := os.WriteFile(target, []byte("x"), 0o400); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+		removed, err := removeExtraneous(target)
+		if err != nil || !removed {
+			t.Fatalf("removeExtraneous = (%v, %v), want (true, nil)", removed, err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("Lstat: %v", err)
+		}
+		if info.Mode().Perm() != 0o500 {
+			t.Fatalf("parent mode = %#o, want 0500", info.Mode().Perm())
+		}
+	})
+
+	t.Run("fail-fast aborts before deletions on copy failure and on first delete failure", func(t *testing.T) {
+		tmp := t.TempDir()
+		nonEmptyDir := filepath.Join(tmp, "nonempty")
+		if err := os.MkdirAll(nonEmptyDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nonEmptyDir, "child.txt"), []byte("x"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		staleFile := filepath.Join(tmp, "stale.txt")
+		if err := os.WriteFile(staleFile, []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		plan := &Plan{
+			Profiles: []string{"p"},
+			Operations: []Operation{
+				{Profile: "p", SourcePath: "/src/f", DestPath: filepath.Join(tmp, "f"), Kind: KindFile},
+			},
+			Deletions: []DeleteOperation{
+				{Profile: "p", DestPath: staleFile, Kind: KindFile},
+			},
+		}
+		copier := &mockCopier{
+			onFile: func(_ context.Context, _, _ string) (fsutil.CopyMethod, error) {
+				return "", errors.New("copy failed")
+			},
+		}
+		summary, err := NewRunner().Run(ctx, plan, copier, RunOptions{FailFast: true})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) || !summary.Aborted {
+			t.Fatalf("expected aborted RuntimeError, got summary=%+v err=%v", summary, err)
+		}
+		if _, statErr := os.Stat(staleFile); statErr != nil {
+			t.Fatalf("staleFile should not be deleted after FailFast copy failure: %v", statErr)
+		}
+
+		// Delete error (removing non-empty directory) aborts FailFast before second deletion.
+		secondFile := filepath.Join(tmp, "second.txt")
+		if err := os.WriteFile(secondFile, []byte("2"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		delPlan := &Plan{
+			Profiles: []string{"p"},
+			Deletions: []DeleteOperation{
+				{Profile: "p", DestPath: nonEmptyDir, Kind: KindDir},
+				{Profile: "p", DestPath: secondFile, Kind: KindFile},
+			},
+		}
+		delSummary, delErr := NewRunner().Run(ctx, delPlan, copier, RunOptions{FailFast: true})
+		if !errors.As(delErr, &rtErr) || !delSummary.Aborted || len(delSummary.Errors) != 1 {
+			t.Fatalf("expected fail-fast delete error, got summary=%+v err=%v", delSummary, delErr)
+		}
+		if _, statErr := os.Stat(secondFile); statErr != nil {
+			t.Fatalf("secondFile should remain untouched after FailFast delete error: %v", statErr)
+		}
+	})
+}

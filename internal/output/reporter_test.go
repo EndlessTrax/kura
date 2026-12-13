@@ -183,6 +183,64 @@ func TestPrintBackupSummaryHumanAndJSON(t *testing.T) {
 			t.Fatal("expected error for nil summary")
 		}
 	})
+
+	t.Run("deletions in verbose, dry-run, and JSON output", func(t *testing.T) {
+		delSummary := &backup.Summary{
+			Profiles: []backup.ProfileSummary{
+				{Profile: "shell", Planned: 2, Copied: 1, Cloned: 1, Deleted: 1, PlannedDeletes: 1},
+			},
+			DeleteResults: []backup.DeleteResult{
+				{Operation: backup.DeleteOperation{Profile: "shell", DestPath: "/dst/stale.txt", Kind: backup.KindFile}},
+			},
+			Errors: []backup.OperationError{
+				{Profile: "shell", DestPath: "/dst/locked.txt", Err: errors.New("permission denied")},
+			},
+		}
+
+		var out, errOut bytes.Buffer
+		if err := NewReporter(&out, &errOut, Options{Verbose: true}).PrintBackupSummary(delSummary); err != nil {
+			t.Fatalf("PrintBackupSummary verbose: %v", err)
+		}
+		if !strings.Contains(out.String(), "[delete:file] (shell) /dst/stale.txt") {
+			t.Fatalf("stdout missing delete line: %q", out.String())
+		}
+		if !strings.Contains(out.String(), "deleted=1") {
+			t.Fatalf("stdout missing deleted=1: %q", out.String())
+		}
+		if !strings.Contains(errOut.String(), "error (shell): /dst/locked.txt") {
+			t.Fatalf("stderr missing fallback DestPath: %q", errOut.String())
+		}
+
+		out.Reset()
+		errOut.Reset()
+		dryDel := &backup.Summary{
+			DryRun:   true,
+			Profiles: []backup.ProfileSummary{{Profile: "shell", Planned: 1, PlannedDeletes: 1}},
+			DeleteResults: []backup.DeleteResult{
+				{Operation: backup.DeleteOperation{Profile: "shell", DestPath: "/dst/stale.txt", Kind: backup.KindFile}, DryRun: true},
+			},
+		}
+		if err := NewReporter(&out, &errOut, Options{}).PrintBackupSummary(dryDel); err != nil {
+			t.Fatalf("PrintBackupSummary dry-run: %v", err)
+		}
+		if !strings.Contains(out.String(), "[dry-run delete:file]") || !strings.Contains(out.String(), "planned_deletes=1") {
+			t.Fatalf("dry-run stdout = %q", out.String())
+		}
+
+		out.Reset()
+		errOut.Reset()
+		if err := NewReporter(&out, &errOut, Options{JSON: true, Verbose: true}).PrintBackupSummary(delSummary); err != nil {
+			t.Fatalf("PrintBackupSummary JSON: %v", err)
+		}
+		parsed := mustUnmarshalJSON(t, out.String())
+		if _, ok := parsed["deletions"]; !ok {
+			t.Fatalf("expected deletions field in verbose JSON: %v", parsed)
+		}
+		totals, ok := parsed["totals"].(map[string]any)
+		if !ok || totals["deleted"] != float64(1) {
+			t.Fatalf("expected totals.deleted=1 in JSON: %v", parsed)
+		}
+	})
 }
 
 func TestPrintListValidationInitVersionAndError(t *testing.T) {

@@ -51,6 +51,7 @@ type DefaultsConfig struct {
 	MirrorPaths        *bool       `yaml:"mirror_paths"`
 	Symlinks           SymlinkMode `yaml:"symlinks"`
 	UseDefaultExcludes *bool       `yaml:"use_default_excludes"`
+	DeleteExtraneous   *bool       `yaml:"delete_extraneous"`
 	Exclude            []string    `yaml:"exclude"`
 	Sources            SourceList  `yaml:"sources"`
 }
@@ -62,6 +63,7 @@ type ProfileConfig struct {
 	Symlinks           SymlinkMode `yaml:"symlinks"`
 	UseDefaultExcludes *bool       `yaml:"use_default_excludes"`
 	InheritDefaults    *bool       `yaml:"inherit_defaults"`
+	DeleteExtraneous   *bool       `yaml:"delete_extraneous"`
 	Exclude            []string    `yaml:"exclude"`
 	Sources            SourceList  `yaml:"sources"`
 }
@@ -96,11 +98,12 @@ func (l *SourceList) UnmarshalYAML(value *yaml.Node) error {
 }
 
 // SourceEntry represents a source item in YAML, decoded from either a plain
-// path string or a mapping with path, dest, and exclude fields.
+// path string or a mapping with path, dest, exclude, and delete_extraneous fields.
 type SourceEntry struct {
-	Path    string   `yaml:"path"`
-	Dest    string   `yaml:"dest"`
-	Exclude []string `yaml:"exclude"`
+	Path             string   `yaml:"path"`
+	Dest             string   `yaml:"dest"`
+	Exclude          []string `yaml:"exclude"`
+	DeleteExtraneous *bool    `yaml:"delete_extraneous"`
 }
 
 // UnmarshalYAML decodes a SourceEntry from either a YAML string scalar or a
@@ -125,7 +128,7 @@ func (s *SourceEntry) UnmarshalYAML(value *yaml.Node) error {
 }
 
 func (s *SourceEntry) unmarshalMapping(value *yaml.Node) error {
-	seen := make(map[string]struct{}, 3)
+	seen := make(map[string]struct{}, 4)
 	var parsed SourceEntry
 
 	for i := 0; i+1 < len(value.Content); i += 2 {
@@ -164,6 +167,20 @@ func (s *SourceEntry) unmarshalMapping(value *yaml.Node) error {
 				return err
 			}
 			parsed.Exclude = excludes
+
+		case "delete_extraneous":
+			if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null" {
+				parsed.DeleteExtraneous = nil
+				continue
+			}
+			if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!bool" {
+				return fmt.Errorf("line %d, column %d: source entry \"delete_extraneous\" must be a boolean", valNode.Line, valNode.Column)
+			}
+			var val bool
+			if err := valNode.Decode(&val); err != nil {
+				return fmt.Errorf("line %d, column %d: source entry \"delete_extraneous\": %w", valNode.Line, valNode.Column, err)
+			}
+			parsed.DeleteExtraneous = &val
 
 		default:
 			return fmt.Errorf("line %d, column %d: unknown field %q in source entry", keyNode.Line, keyNode.Column, key)
@@ -228,18 +245,20 @@ type ResolvedProfile struct {
 	Symlinks           SymlinkMode
 	UseDefaultExcludes bool
 	InheritDefaults    bool
+	DeleteExtraneous   bool
 	Excludes           []string
 	Sources            []ResolvedSource
 }
 
 // ResolvedSource represents one validated source entry and its resolved target path.
 type ResolvedSource struct {
-	RawPath      string
-	SourcePath   string
-	DestPath     string
-	ExplicitDest string
-	Excludes     []string
-	FromDefaults bool
+	RawPath          string
+	SourcePath       string
+	DestPath         string
+	ExplicitDest     string
+	Excludes         []string
+	DeleteExtraneous bool
+	FromDefaults     bool
 }
 
 // Error represents a configuration parsing, schema, path, or collision error

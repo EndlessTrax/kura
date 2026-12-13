@@ -375,7 +375,7 @@ func TestCLICompletionVersionAndUsageErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown command and unknown flag exit 2", func(t *testing.T) {
+	t.Run("unknown flag and unknown command exit 2", func(t *testing.T) {
 		if code, _, _ := runCLI(t, home, "nope"); code != ExitUsage {
 			t.Fatalf("unknown cmd exit=%d, want 2", code)
 		}
@@ -383,4 +383,121 @@ func TestCLICompletionVersionAndUsageErrors(t *testing.T) {
 			t.Fatalf("unknown flag exit=%d, want 2", code)
 		}
 	})
+}
+
+func TestCLIDeleteExtraneous(t *testing.T) {
+	home := t.TempDir()
+	appDir := filepath.Join(home, ".config", "app")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	keepFile := filepath.Join(appDir, "keep.conf")
+	dropFile := filepath.Join(appDir, "drop.conf")
+	logFile := filepath.Join(appDir, "debug.log")
+	for _, f := range []string{keepFile, dropFile, logFile} {
+		if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", f, err)
+		}
+	}
+
+	cfgPath := filepath.Join(home, "kura.yaml")
+	writeCfg := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("WriteFile cfg: %v", err)
+		}
+	}
+
+	writeCfg(`
+version: 1
+profiles:
+  app:
+    destination: "~/Backups"
+    sources:
+      - "~/.config/app"
+`)
+
+	// Initial backup copies all three files.
+	if code, _, stderr := runCLI(t, home, "-c", cfgPath, "backup"); code != ExitSuccess {
+		t.Fatalf("initial backup code=%d stderr=%q", code, stderr)
+	}
+
+	// Mutually exclusive flags exit 2.
+	if code, _, _ := runCLI(t, home, "-c", cfgPath, "backup", "--delete", "--no-delete"); code != ExitUsage {
+		t.Fatalf("--delete --no-delete exit=%d, want 2", code)
+	}
+
+	// Remove drop.conf and newly exclude *.log, plus enable delete_extraneous in config.
+	if err := os.Remove(dropFile); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	writeCfg(`
+version: 1
+profiles:
+  app:
+    destination: "~/Backups"
+    delete_extraneous: true
+    exclude:
+      - "**/*.log"
+    sources:
+      - "~/.config/app"
+`)
+
+	bakDrop := filepath.Join(home, "Backups", ".config", "app", "drop.conf")
+	bakLog := filepath.Join(home, "Backups", ".config", "app", "debug.log")
+	bakKeep := filepath.Join(home, "Backups", ".config", "app", "keep.conf")
+
+	// Dry-run plans 2 deletions without removing files.
+	code, stdout, stderr := runCLI(t, home, "-c", cfgPath, "--json", "backup", "--dry-run")
+	if code != ExitSuccess || stderr != "" {
+		t.Fatalf("dry-run code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	dryJSON := decodeSingleJSON(t, stdout)
+	dels, ok := dryJSON["deletions"].([]any)
+	if !ok || len(dels) != 2 {
+		t.Fatalf("expected 2 dry-run deletions in JSON, got %v", dryJSON)
+	}
+	if _, err := os.Stat(bakDrop); err != nil {
+		t.Fatalf("dry-run should preserve %q: %v", bakDrop, err)
+	}
+
+	// --no-delete suppresses config delete_extraneous: true.
+	code, stdout, stderr = runCLI(t, home, "-c", cfgPath, "--json", "backup", "--no-delete")
+	if code != ExitSuccess || stderr != "" {
+		t.Fatalf("--no-delete code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	if _, err := os.Stat(bakDrop); err != nil {
+		t.Fatalf("--no-delete should preserve %q: %v", bakDrop, err)
+	}
+
+	// Switch config back to delete_extraneous: false and force deletion via --delete.
+	writeCfg(`
+version: 1
+profiles:
+  app:
+    destination: "~/Backups"
+    delete_extraneous: false
+    exclude:
+      - "**/*.log"
+    sources:
+      - "~/.config/app"
+`)
+	code, stdout, stderr = runCLI(t, home, "-c", cfgPath, "--json", "backup", "--delete")
+	if code != ExitSuccess || stderr != "" {
+		t.Fatalf("--delete code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	delJSON := decodeSingleJSON(t, stdout)
+	totals, ok := delJSON["totals"].(map[string]any)
+	if !ok || totals["deleted"] != float64(2) {
+		t.Fatalf("expected totals.deleted=2 in JSON, got %v", delJSON)
+	}
+	if _, err := os.Stat(bakDrop); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %q deleted, err=%v", bakDrop, err)
+	}
+	if _, err := os.Stat(bakLog); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %q deleted, err=%v", bakLog, err)
+	}
+	if _, err := os.Stat(bakKeep); err != nil {
+		t.Fatalf("expected %q kept, err=%v", bakKeep, err)
+	}
 }
