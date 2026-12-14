@@ -204,7 +204,7 @@ func resolveDefaults(d *DefaultsConfig, home string) (*resolvedDefaults, error) 
 		mirrorPaths:        boolOrDefault(d.MirrorPaths, true),
 		symlinks:           symlinks,
 		useDefaultExcludes: boolOrDefault(d.UseDefaultExcludes, true),
-		deleteExtraneous:   boolOrDefault(d.DeleteExtraneous, false),
+		deleteExtraneous:   strictBoolOrDefault(d.DeleteExtraneous, false),
 		excludes:           slices.Clone(d.Exclude),
 		sources:            sources,
 	}, nil
@@ -220,7 +220,7 @@ func resolveProfile(
 	inheritDefaults := boolOrDefault(p.InheritDefaults, true)
 	mirrorPaths := boolOrDefault(p.MirrorPaths, defs.mirrorPaths)
 	useDefaultExcludes := boolOrDefault(p.UseDefaultExcludes, defs.useDefaultExcludes)
-	deleteExtraneous := boolOrDefault(p.DeleteExtraneous, defs.deleteExtraneous)
+	deleteExtraneous := strictBoolOrDefault(p.DeleteExtraneous, defs.deleteExtraneous)
 
 	symlinks := p.Symlinks
 	if symlinks == "" {
@@ -379,7 +379,7 @@ func resolveSourceEntries(scope string, entries SourceList, home string, fromDef
 
 		var deleteExtraneous *bool
 		if entry.DeleteExtraneous != nil {
-			v := *entry.DeleteExtraneous
+			v := bool(*entry.DeleteExtraneous)
 			deleteExtraneous = &v
 		}
 
@@ -510,6 +510,13 @@ func mergeExcludes(groups ...[]string) []string {
 func boolOrDefault(val *bool, fallback bool) bool {
 	if val != nil {
 		return *val
+	}
+	return fallback
+}
+
+func strictBoolOrDefault(val *StrictBool, fallback bool) bool {
+	if val != nil {
+		return bool(*val)
 	}
 	return fallback
 }

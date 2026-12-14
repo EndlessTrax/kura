@@ -808,4 +808,127 @@ profiles:
 			t.Fatalf("expected 0 deletions under DeleteModeDisable, got %+v", planDisabled.Deletions)
 		}
 	})
+
+	t.Run("does not register destination root itself when source is home directory", func(t *testing.T) {
+		home := t.TempDir()
+		extDest := filepath.Join(t.TempDir(), "vault")
+		if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("z"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(extDest, ".git"), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(extDest, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(extDest, "README.md"), []byte("readme"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		yamlCfg := `
+version: 1
+profiles:
+  full:
+    destination: "` + extDest + `"
+    delete_extraneous: true
+    sources:
+      - "~"
+`
+		cfg := loadTestConfig(t, home, yamlCfg)
+		plan, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{DeleteMode: DeleteModeForce})
+		if err != nil {
+			t.Fatalf("PlanWithOptions unexpected error: %v", err)
+		}
+		if len(plan.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions at destination root for source ~, got %+v", plan.Deletions)
+		}
+	})
+
+	t.Run("detects physical collision through symlinked destination ancestor even with deletion disabled", func(t *testing.T) {
+		home := t.TempDir()
+		dirA := filepath.Join(home, "dirA")
+		dirB := filepath.Join(home, "dirB")
+		destRoot := filepath.Join(home, "Backups")
+		for _, d := range []string{filepath.Join(dirA, "sub"), dirB, filepath.Join(destRoot, "merged"), filepath.Join(destRoot, "other")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dirA, "sub", "config"), []byte("a"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dirB, "config"), []byte("b"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(destRoot, "other"), filepath.Join(destRoot, "merged", "sub")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: false
+    sources:
+      - path: "~/dirA"
+        dest: "merged"
+      - path: "~/dirB"
+        dest: "other"
+`)
+		_, err := NewPlanner().Plan(ctx, cfg, nil)
+		var usageErr *UsageError
+		if !errors.As(err, &usageErr) {
+			t.Fatalf("expected *UsageError for physical symlink ancestor collision, got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "destination collision") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("refuses to scan extraneous files through symlinked backup ancestor", func(t *testing.T) {
+		home := t.TempDir()
+		srcDir := filepath.Join(home, ".config", "app")
+		outside := filepath.Join(home, "outside")
+		outsideApp := filepath.Join(outside, "app")
+		destRoot := filepath.Join(home, "Backups")
+		for _, d := range []string{srcDir, outsideApp, destRoot} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "keep.conf"), []byte("keep"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		outsideSecret := filepath.Join(outsideApp, "outside-secret.txt")
+		if err := os.WriteFile(outsideSecret, []byte("precious"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(destRoot, ".config")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: true
+    sources:
+      - "~/.config/app"
+`)
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan unexpected error: %v", err)
+		}
+		if len(plan.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions through symlinked backup ancestor, got %+v", plan.Deletions)
+		}
+		if len(plan.Issues) != 1 || !strings.Contains(plan.Issues[0].Err.Error(), "symlinked backup path") {
+			t.Fatalf("expected 1 PlanIssue mentioning symlinked backup path, got %+v", plan.Issues)
+		}
+		if _, err := os.Stat(outsideSecret); err != nil {
+			t.Fatalf("expected outside file untouched, err=%v", err)
+		}
+	})
 }

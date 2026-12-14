@@ -106,6 +106,7 @@ type PlanOptions struct {
 // DeleteOperation represents one extraneous destination entry scheduled for removal.
 type DeleteOperation struct {
 	Profile    string
+	DestRoot   string
 	DestPath   string
 	Kind       EntryKind
 	FromConfig bool
@@ -138,13 +139,14 @@ type managedDirRoot struct {
 }
 
 type walkContext struct {
-	plan          *Plan
-	homeDir       string
-	profile       *config.ResolvedProfile
-	source        config.ResolvedSource
-	seenDests     map[string]Operation
-	deleteEnabled bool
-	managedRoots  *[]managedDirRoot
+	plan            *Plan
+	homeDir         string
+	profile         *config.ResolvedProfile
+	source          config.ResolvedSource
+	seenDests       map[string]Operation
+	expectedLexical map[string]EntryKind
+	deleteEnabled   bool
+	managedRoots    *[]managedDirRoot
 }
 
 // Plan resolves targeted profiles from cfg into a deterministic Plan without
@@ -172,6 +174,7 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 		Profiles: targetProfiles,
 	}
 	seenDests := make(map[string]Operation)
+	expectedLexical := make(map[string]EntryKind)
 	var managedRoots []managedDirRoot
 
 	for _, name := range targetProfiles {
@@ -190,13 +193,14 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 			}
 
 			wctx := &walkContext{
-				plan:          plan,
-				homeDir:       cfg.HomeDir,
-				profile:       prof,
-				source:        src,
-				seenDests:     seenDests,
-				deleteEnabled: effectiveDeleteExtraneous(src.DeleteExtraneous, opts.DeleteMode),
-				managedRoots:  &managedRoots,
+				plan:            plan,
+				homeDir:         cfg.HomeDir,
+				profile:         prof,
+				source:          src,
+				seenDests:       seenDests,
+				expectedLexical: expectedLexical,
+				deleteEnabled:   effectiveDeleteExtraneous(src.DeleteExtraneous, opts.DeleteMode),
+				managedRoots:    &managedRoots,
 			}
 			detector := fsutil.NewCycleDetector()
 			if err := walkEntry(ctx, wctx, src.SourcePath, src.DestPath, "", detector); err != nil {
@@ -205,7 +209,7 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 		}
 	}
 
-	if err := planExtraneousDeletions(ctx, cfg, plan, managedRoots, seenDests); err != nil {
+	if err := planExtraneousDeletions(ctx, cfg, plan, managedRoots, expectedLexical); err != nil {
 		return nil, err
 	}
 
@@ -435,27 +439,34 @@ func walkDirectory(
 		}
 	}
 
-	// Fail closed: only schedule extraneous pruning inside this source directory
-	// if its entire walk completed with zero planning/permission issues.
+	// Fail closed: only schedule extraneous pruning inside strict subdirectories of
+	// the profile destination when the entire directory walk completed cleanly.
 	if relPath == "" && wctx.deleteEnabled && len(wctx.plan.Issues) == issuesBefore {
-		*wctx.managedRoots = append(*wctx.managedRoots, managedDirRoot{
-			profile:    wctx.profile.Name,
-			profDest:   wctx.profile.Destination,
-			destPath:   dstPath,
-			fromConfig: wctx.source.DeleteExtraneous,
-		})
+		canonProfDest := canonicalizeFallback(wctx.profile.Destination)
+		canonDst := lexicalCanonicalPath(wctx.profile.Destination, dstPath)
+		if isStrictSubpath(canonProfDest, canonDst) {
+			*wctx.managedRoots = append(*wctx.managedRoots, managedDirRoot{
+				profile:    wctx.profile.Name,
+				profDest:   wctx.profile.Destination,
+				destPath:   dstPath,
+				fromConfig: wctx.source.DeleteExtraneous,
+			})
+		}
 	}
 
 	return nil
 }
 
 func (w *walkContext) addOperation(op Operation) error {
-	dKey := lexicalDestKey(w.profile.Destination, op.DestPath)
-	if prev, exists := w.seenDests[dKey]; exists {
+	pKey := physicalDestKey(op.DestPath)
+	lKey := lexicalDestKey(w.profile.Destination, op.DestPath)
+	if prev, exists := w.seenDests[pKey]; exists {
 		if prev.Kind == KindDir && op.Kind == KindDir {
+			w.expectedLexical[lKey] = op.Kind
 			return nil
 		}
 		if prev.Kind == op.Kind && sourceKey(prev.SourcePath) == sourceKey(op.SourcePath) {
+			w.expectedLexical[lKey] = op.Kind
 			return nil
 		}
 		return &UsageError{
@@ -466,7 +477,8 @@ func (w *walkContext) addOperation(op Operation) error {
 		}
 	}
 
-	w.seenDests[dKey] = op
+	w.seenDests[pKey] = op
+	w.expectedLexical[lKey] = op.Kind
 	w.plan.Operations = append(w.plan.Operations, op)
 	return nil
 }
@@ -575,6 +587,10 @@ func sourceKey(absPath string) string {
 	return strings.ToLower(filepath.Join(parent, filepath.Base(cleaned)))
 }
 
+func physicalDestKey(absPath string) string {
+	return sourceKey(absPath)
+}
+
 func lexicalCanonicalPath(profDest, absPath string) string {
 	if profDest != "" {
 		if rel, ok := segmentRelative(profDest, absPath); ok {
@@ -614,12 +630,16 @@ func isCleanSubpath(parentAbs, childAbs string) bool {
 	return ok
 }
 
+func isStrictSubpath(parentAbs, childAbs string) bool {
+	return isCleanSubpath(parentAbs, childAbs) && !isCleanSubpath(childAbs, parentAbs)
+}
+
 func planExtraneousDeletions(
 	ctx context.Context,
 	cfg *config.ResolvedConfig,
 	plan *Plan,
 	roots []managedDirRoot,
-	seenDests map[string]Operation,
+	expectedLexical map[string]EntryKind,
 ) error {
 	if len(roots) == 0 {
 		return nil
@@ -634,7 +654,7 @@ func planExtraneousDeletions(
 		}
 		canonRoot := lexicalCanonicalPath(root.profDest, root.destPath)
 		protected := protectedDescendantsForRoot(canonRoot, allDests)
-		if err := scanExtraneousDir(ctx, plan, root, canonRoot, seenDests, protected); err != nil {
+		if err := scanExtraneousDir(ctx, plan, root, canonRoot, expectedLexical, protected); err != nil {
 			return err
 		}
 	}
@@ -673,7 +693,7 @@ func protectedDescendantsForRoot(canonRoot string, allDests []string) []string {
 	for _, cand := range allDests {
 		// Protect strict descendants owned by any profile (even untargeted ones),
 		// without protecting the root directory itself.
-		if isCleanSubpath(canonRoot, cand) && !isCleanSubpath(cand, canonRoot) {
+		if isStrictSubpath(canonRoot, cand) {
 			protected = append(protected, cand)
 		}
 	}
@@ -685,10 +705,15 @@ func scanExtraneousDir(
 	plan *Plan,
 	root managedDirRoot,
 	canonRoot string,
-	seenDests map[string]Operation,
+	expectedLexical map[string]EntryKind,
 	protectedPrefixes []string,
 ) error {
-	info, err := os.Lstat(root.destPath)
+	relRoot, ok := segmentRelative(root.profDest, root.destPath)
+	if !ok || relRoot == "." || relRoot == "" {
+		return nil
+	}
+
+	destRoot, err := os.OpenRoot(root.profDest)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -696,31 +721,109 @@ func scanExtraneousDir(
 		plan.Issues = append(plan.Issues, PlanIssue{
 			Profile:  root.profile,
 			DestPath: root.destPath,
-			Err:      macos.AnnotateTCCError(root.destPath, fmt.Errorf("stat backup directory %q: %w", root.destPath, err)),
+			Err:      macos.AnnotateTCCError(root.profDest, fmt.Errorf("open backup destination %q: %w", root.profDest, err)),
 		})
 		return nil
 	}
-	if !info.IsDir() {
+	defer func() {
+		_ = destRoot.Close()
+	}()
+
+	relSlash := filepath.ToSlash(relRoot)
+	safe, checkErr := verifyNoSymlinkComponents(destRoot, root.profDest, relSlash)
+	if checkErr != nil {
+		if errors.Is(checkErr, os.ErrNotExist) {
+			return nil
+		}
+		plan.Issues = append(plan.Issues, PlanIssue{
+			Profile:  root.profile,
+			DestPath: root.destPath,
+			Err:      checkErr,
+		})
+		return nil
+	}
+	if !safe {
 		return nil
 	}
 
-	_, err = walkExtraneous(ctx, plan, root, root.destPath, canonRoot, seenDests, protectedPrefixes)
+	_, err = walkExtraneous(ctx, plan, destRoot, root, relSlash, root.destPath, canonRoot, expectedLexical, protectedPrefixes)
 	return err
+}
+
+func verifyNoSymlinkComponents(destRoot *os.Root, rootAbs, relSlash string) (bool, error) {
+	segs := strings.Split(relSlash, "/")
+	cur := ""
+	var lastInfo fs.FileInfo
+
+	for i, seg := range segs {
+		if cur == "" {
+			cur = seg
+		} else {
+			cur += "/" + seg
+		}
+
+		fi, err := destRoot.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, os.ErrNotExist
+			}
+			full := filepath.Join(rootAbs, filepath.FromSlash(cur))
+			return false, macos.AnnotateTCCError(full, fmt.Errorf("stat backup directory %q: %w", full, err))
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			full := filepath.Join(rootAbs, filepath.FromSlash(cur))
+			return false, fmt.Errorf("refusing to prune extraneous files through symlinked backup path %q", full)
+		}
+		if i < len(segs)-1 && !fi.IsDir() {
+			return false, nil
+		}
+		lastInfo = fi
+	}
+
+	if lastInfo == nil || !lastInfo.IsDir() {
+		return false, nil
+	}
+	return true, nil
 }
 
 func walkExtraneous(
 	ctx context.Context,
 	plan *Plan,
+	destRoot *os.Root,
 	root managedDirRoot,
-	dirPath, canonDir string,
-	seenDests map[string]Operation,
+	relDir, dirPath, canonDir string,
+	expectedLexical map[string]EntryKind,
 	protectedPrefixes []string,
 ) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
-	entries, err := os.ReadDir(dirPath)
+	dirInfo, err := destRoot.Lstat(relDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		plan.Issues = append(plan.Issues, PlanIssue{
+			Profile:  root.profile,
+			DestPath: dirPath,
+			Err:      macos.AnnotateTCCError(dirPath, fmt.Errorf("stat backup directory %q: %w", dirPath, err)),
+		})
+		return true, nil
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		plan.Issues = append(plan.Issues, PlanIssue{
+			Profile:  root.profile,
+			DestPath: dirPath,
+			Err:      fmt.Errorf("refusing to prune extraneous files through symlinked backup path %q", dirPath),
+		})
+		return true, nil
+	}
+	if !dirInfo.IsDir() {
+		return false, nil
+	}
+
+	f, err := destRoot.Open(relDir)
 	if err != nil {
 		plan.Issues = append(plan.Issues, PlanIssue{
 			Profile:  root.profile,
@@ -729,6 +832,20 @@ func walkExtraneous(
 		})
 		return true, nil
 	}
+	entries, readErr := f.ReadDir(-1)
+	_ = f.Close()
+	if readErr != nil {
+		plan.Issues = append(plan.Issues, PlanIssue{
+			Profile:  root.profile,
+			DestPath: dirPath,
+			Err:      macos.AnnotateTCCError(dirPath, fmt.Errorf("read backup directory %q: %w", dirPath, readErr)),
+		})
+		return true, nil
+	}
+
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
 
 	dirProtected := false
 	for _, entry := range entries {
@@ -737,6 +854,7 @@ func walkExtraneous(
 		}
 
 		name := entry.Name()
+		childRel := relDir + "/" + name
 		childPath := filepath.Join(dirPath, name)
 		canonChild := filepath.Join(canonDir, name)
 
@@ -746,14 +864,14 @@ func walkExtraneous(
 		}
 
 		dKey := strings.ToLower(canonChild)
-		op, expected := seenDests[dKey]
+		expectedKind, expected := expectedLexical[dKey]
 
 		isSymlink := entry.Type()&fs.ModeSymlink != 0
 		isRealDir := !isSymlink && entry.IsDir()
 
 		if expected {
-			if op.Kind == KindDir && isRealDir {
-				childProtected, err := walkExtraneous(ctx, plan, root, childPath, canonChild, seenDests, protectedPrefixes)
+			if expectedKind == KindDir && isRealDir {
+				childProtected, err := walkExtraneous(ctx, plan, destRoot, root, childRel, childPath, canonChild, expectedLexical, protectedPrefixes)
 				if err != nil {
 					return false, err
 				}
@@ -765,7 +883,7 @@ func walkExtraneous(
 		}
 
 		if isRealDir {
-			childProtected, err := walkExtraneous(ctx, plan, root, childPath, canonChild, seenDests, protectedPrefixes)
+			childProtected, err := walkExtraneous(ctx, plan, destRoot, root, childRel, childPath, canonChild, expectedLexical, protectedPrefixes)
 			if err != nil {
 				return false, err
 			}
@@ -775,6 +893,7 @@ func walkExtraneous(
 			}
 			plan.Deletions = append(plan.Deletions, DeleteOperation{
 				Profile:    root.profile,
+				DestRoot:   root.profDest,
 				DestPath:   childPath,
 				Kind:       KindDir,
 				FromConfig: root.fromConfig,
@@ -788,6 +907,7 @@ func walkExtraneous(
 		}
 		plan.Deletions = append(plan.Deletions, DeleteOperation{
 			Profile:    root.profile,
+			DestRoot:   root.profDest,
 			DestPath:   childPath,
 			Kind:       kind,
 			FromConfig: root.fromConfig,

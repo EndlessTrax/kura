@@ -6,15 +6,20 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/EndlessTrax/kura/internal/fsutil"
 	"github.com/EndlessTrax/kura/internal/macos"
 )
 
-const defaultDirMode fs.FileMode = 0o750
+const (
+	defaultDirMode fs.FileMode = 0o750
+	chmodModeMask  fs.FileMode = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+)
 
 // RuntimeError indicates one or more runtime failures occurred during planning
 // or execution (mapped to CLI exit code 1).
@@ -213,7 +218,10 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 			continue
 		}
 
-		removed, delErr := removeExtraneous(del.DestPath)
+		removed, delErr := removeExtraneous(del)
+		if removed {
+			ps.Deleted++
+		}
 		if delErr != nil {
 			if errors.Is(delErr, context.Canceled) || errors.Is(delErr, context.DeadlineExceeded) {
 				summary.Aborted = true
@@ -244,7 +252,6 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		}
 
 		if removed {
-			ps.Deleted++
 			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
 				Operation: del,
 			})
@@ -262,8 +269,71 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	return summary, nil
 }
 
-func removeExtraneous(path string) (bool, error) {
-	err := os.Remove(path)
+func removeExtraneous(del DeleteOperation) (bool, error) {
+	return removeExtraneousWithChmod(del, func(root *os.Root, rel string, mode fs.FileMode) error {
+		return root.Chmod(rel, mode)
+	})
+}
+
+func removeExtraneousWithChmod(
+	del DeleteOperation,
+	chmodFn func(root *os.Root, rel string, mode fs.FileMode) error,
+) (bool, error) {
+	var rootPath, relPath string
+	if del.DestRoot != "" {
+		rel, ok := segmentRelative(del.DestRoot, del.DestPath)
+		if !ok || rel == "." || rel == "" {
+			return false, fmt.Errorf("refusing to delete %q outside destination root %q", del.DestPath, del.DestRoot)
+		}
+		rootPath = del.DestRoot
+		relPath = filepath.ToSlash(rel)
+	} else {
+		if strings.TrimSpace(del.DestPath) == "" {
+			return false, fmt.Errorf("delete destination path cannot be empty")
+		}
+		cleaned := filepath.Clean(del.DestPath)
+		base := filepath.Base(cleaned)
+		if base == "" || base == "." || base == string(filepath.Separator) {
+			return false, fmt.Errorf("invalid delete destination path %q", del.DestPath)
+		}
+		rootPath = filepath.Dir(cleaned)
+		relPath = base
+	}
+
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open destination root %q: %w", rootPath, err)
+	}
+	defer func() {
+		_ = root.Close()
+	}()
+
+	segs := strings.Split(relPath, "/")
+	cur := ""
+	for i := 0; i < len(segs)-1; i++ {
+		if cur == "" {
+			cur = segs[i]
+		} else {
+			cur += "/" + segs[i]
+		}
+		fi, statErr := root.Lstat(cur)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return false, nil
+			}
+			ancFull := filepath.Join(rootPath, filepath.FromSlash(cur))
+			return false, fmt.Errorf("stat backup ancestor %q: %w", ancFull, statErr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			ancFull := filepath.Join(rootPath, filepath.FromSlash(cur))
+			return false, fmt.Errorf("refusing to delete %q through symlinked backup ancestor %q", del.DestPath, ancFull)
+		}
+	}
+
+	err = root.Remove(relPath)
 	if err == nil {
 		return true, nil
 	}
@@ -272,25 +342,45 @@ func removeExtraneous(path string) (bool, error) {
 	}
 
 	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) {
-		parent := filepath.Dir(path)
-		parentInfo, statErr := os.Lstat(parent)
-		if statErr == nil && parentInfo.IsDir() && parentInfo.Mode().Perm()&0o200 == 0 {
-			origPerm := parentInfo.Mode().Perm()
-			if chErr := os.Chmod(parent, origPerm|0o200); chErr == nil {
-				retryErr := os.Remove(path)
-				_ = os.Chmod(parent, origPerm)
-				if retryErr == nil {
-					return true, nil
+		parentRel := path.Dir(relPath)
+		canChmodParent := parentRel != "." || del.DestRoot == ""
+		if canChmodParent {
+			parentInfo, statErr := root.Lstat(parentRel)
+			if statErr == nil && parentInfo.IsDir() && parentInfo.Mode()&os.ModeSymlink == 0 && parentInfo.Mode().Perm()&0o200 == 0 {
+				origMode := parentInfo.Mode() & chmodModeMask
+				if chErr := chmodFn(root, parentRel, origMode|0o200); chErr == nil {
+					retryErr := root.Remove(relPath)
+					restoreErr := chmodFn(root, parentRel, origMode)
+
+					parentFull := rootPath
+					if parentRel != "." {
+						parentFull = filepath.Join(rootPath, filepath.FromSlash(parentRel))
+					}
+
+					switch {
+					case retryErr == nil:
+						if restoreErr != nil {
+							return true, fmt.Errorf("restore permissions on %q after deleting %q: %w", parentFull, del.DestPath, restoreErr)
+						}
+						return true, nil
+					case errors.Is(retryErr, os.ErrNotExist):
+						if restoreErr != nil {
+							return false, fmt.Errorf("restore permissions on %q: %w", parentFull, restoreErr)
+						}
+						return false, nil
+					default:
+						delWrapped := fmt.Errorf("delete extraneous %q: %w", del.DestPath, retryErr)
+						if restoreErr != nil {
+							return false, errors.Join(delWrapped, fmt.Errorf("restore permissions on %q: %w", parentFull, restoreErr))
+						}
+						return false, delWrapped
+					}
 				}
-				if errors.Is(retryErr, os.ErrNotExist) {
-					return false, nil
-				}
-				err = retryErr
 			}
 		}
 	}
 
-	return false, fmt.Errorf("delete extraneous %q: %w", path, err)
+	return false, fmt.Errorf("delete extraneous %q: %w", del.DestPath, err)
 }
 
 func executeOperation(ctx context.Context, op Operation, copier fsutil.Copier) (fsutil.CopyMethod, error) {

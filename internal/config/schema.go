@@ -26,6 +26,28 @@ func (m SymlinkMode) IsValid() bool {
 	return m == SymlinkPreserve || m == SymlinkFollow
 }
 
+// StrictBool decodes strictly from YAML 1.2 boolean scalars (true/false) and
+// rejects YAML 1.1 aliases such as yes/no/on/off or non-boolean scalars.
+type StrictBool bool
+
+// UnmarshalYAML decodes a strict YAML 1.2 boolean scalar.
+func (b *StrictBool) UnmarshalYAML(value *yaml.Node) error {
+	value = unwrapAlias(value)
+	if value.Kind != yaml.ScalarNode || value.ShortTag() != "!!bool" {
+		return fmt.Errorf("line %d, column %d: must be a boolean (true or false)", value.Line, value.Column)
+	}
+	switch value.Value {
+	case "true", "True", "TRUE":
+		*b = true
+		return nil
+	case "false", "False", "FALSE":
+		*b = false
+		return nil
+	default:
+		return fmt.Errorf("line %d, column %d: must be a boolean (true or false), got %q", value.Line, value.Column, value.Value)
+	}
+}
+
 // DefaultMacOSExcludes returns a fresh slice of standard macOS metadata glob
 // patterns excluded when use_default_excludes is enabled.
 func DefaultMacOSExcludes() []string {
@@ -51,7 +73,7 @@ type DefaultsConfig struct {
 	MirrorPaths        *bool       `yaml:"mirror_paths"`
 	Symlinks           SymlinkMode `yaml:"symlinks"`
 	UseDefaultExcludes *bool       `yaml:"use_default_excludes"`
-	DeleteExtraneous   *bool       `yaml:"delete_extraneous"`
+	DeleteExtraneous   *StrictBool `yaml:"delete_extraneous"`
 	Exclude            []string    `yaml:"exclude"`
 	Sources            SourceList  `yaml:"sources"`
 }
@@ -63,7 +85,7 @@ type ProfileConfig struct {
 	Symlinks           SymlinkMode `yaml:"symlinks"`
 	UseDefaultExcludes *bool       `yaml:"use_default_excludes"`
 	InheritDefaults    *bool       `yaml:"inherit_defaults"`
-	DeleteExtraneous   *bool       `yaml:"delete_extraneous"`
+	DeleteExtraneous   *StrictBool `yaml:"delete_extraneous"`
 	Exclude            []string    `yaml:"exclude"`
 	Sources            SourceList  `yaml:"sources"`
 }
@@ -100,10 +122,10 @@ func (l *SourceList) UnmarshalYAML(value *yaml.Node) error {
 // SourceEntry represents a source item in YAML, decoded from either a plain
 // path string or a mapping with path, dest, exclude, and delete_extraneous fields.
 type SourceEntry struct {
-	Path             string   `yaml:"path"`
-	Dest             string   `yaml:"dest"`
-	Exclude          []string `yaml:"exclude"`
-	DeleteExtraneous *bool    `yaml:"delete_extraneous"`
+	Path             string      `yaml:"path"`
+	Dest             string      `yaml:"dest"`
+	Exclude          []string    `yaml:"exclude"`
+	DeleteExtraneous *StrictBool `yaml:"delete_extraneous"`
 }
 
 // UnmarshalYAML decodes a SourceEntry from either a YAML string scalar or a
@@ -169,16 +191,13 @@ func (s *SourceEntry) unmarshalMapping(value *yaml.Node) error {
 			parsed.Exclude = excludes
 
 		case "delete_extraneous":
-			if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null" {
+			if valNode.Kind == yaml.ScalarNode && valNode.ShortTag() == "!!null" {
 				parsed.DeleteExtraneous = nil
 				continue
 			}
-			if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!bool" {
+			var val StrictBool
+			if err := val.UnmarshalYAML(valNode); err != nil {
 				return fmt.Errorf("line %d, column %d: source entry \"delete_extraneous\" must be a boolean", valNode.Line, valNode.Column)
-			}
-			var val bool
-			if err := valNode.Decode(&val); err != nil {
-				return fmt.Errorf("line %d, column %d: source entry \"delete_extraneous\": %w", valNode.Line, valNode.Column, err)
 			}
 			parsed.DeleteExtraneous = &val
 

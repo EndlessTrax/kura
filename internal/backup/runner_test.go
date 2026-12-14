@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -479,8 +480,108 @@ profiles:
 		}
 	})
 
-	t.Run("removeExtraneous restores 0500 mode on retained read-only parent", func(t *testing.T) {
-		dir := filepath.Join(t.TempDir(), "ro-parent")
+	t.Run("removeExtraneous restores mode and sticky bit on retained read-only parent", func(t *testing.T) {
+		destRoot := t.TempDir()
+		dir := filepath.Join(destRoot, "ro-parent")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		target := filepath.Join(dir, "stale.txt")
+		if err := os.WriteFile(target, []byte("x"), 0o400); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		wantMode := fs.FileMode(0o500) | fs.ModeSticky
+		if err := os.Chmod(dir, wantMode); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+
+		removed, err := removeExtraneous(DeleteOperation{
+			Profile:  "p",
+			DestRoot: destRoot,
+			DestPath: target,
+			Kind:     KindFile,
+		})
+		if err != nil || !removed {
+			t.Fatalf("removeExtraneous = (%v, %v), want (true, nil)", removed, err)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatalf("Lstat: %v", err)
+		}
+		gotMode := info.Mode() & chmodModeMask
+		if gotMode != wantMode {
+			t.Fatalf("parent mode = %v (%#o), want %v (%#o)", gotMode, gotMode, wantMode, wantMode)
+		}
+	})
+
+	t.Run("removeExtraneous refuses deletion through symlinked ancestor or outside DestRoot", func(t *testing.T) {
+		destRoot := t.TempDir()
+		outside := t.TempDir()
+		outsideSub := filepath.Join(outside, "sub")
+		if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		outsideTarget := filepath.Join(outsideSub, "precious.txt")
+		if err := os.WriteFile(outsideTarget, []byte("safe"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(outsideSub, filepath.Join(destRoot, "escape")); err != nil {
+			t.Fatalf("Symlink external: %v", err)
+		}
+
+		insideReal := filepath.Join(destRoot, "real")
+		if err := os.MkdirAll(insideReal, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		insideTarget := filepath.Join(insideReal, "keep.txt")
+		if err := os.WriteFile(insideTarget, []byte("keep"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(insideReal, filepath.Join(destRoot, "alias")); err != nil {
+			t.Fatalf("Symlink internal: %v", err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			del  DeleteOperation
+			want string
+		}{
+			{
+				name: "external symlink ancestor",
+				del:  DeleteOperation{Profile: "p", DestRoot: destRoot, DestPath: filepath.Join(destRoot, "escape", "precious.txt"), Kind: KindFile},
+				want: "symlinked backup ancestor",
+			},
+			{
+				name: "internal symlink ancestor",
+				del:  DeleteOperation{Profile: "p", DestRoot: destRoot, DestPath: filepath.Join(destRoot, "alias", "keep.txt"), Kind: KindFile},
+				want: "symlinked backup ancestor",
+			},
+			{
+				name: "target equals DestRoot",
+				del:  DeleteOperation{Profile: "p", DestRoot: destRoot, DestPath: destRoot, Kind: KindDir},
+				want: "outside destination root",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				removed, err := removeExtraneous(tc.del)
+				if removed || err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("removeExtraneous = (%v, %v), want false and error containing %q", removed, err, tc.want)
+				}
+			})
+		}
+
+		if _, err := os.Stat(outsideTarget); err != nil {
+			t.Fatalf("outsideTarget should remain untouched: %v", err)
+		}
+		if _, err := os.Stat(insideTarget); err != nil {
+			t.Fatalf("insideTarget should remain untouched: %v", err)
+		}
+	})
+
+	t.Run("removeExtraneousWithChmod propagates permission restoration errors", func(t *testing.T) {
+		destRoot := t.TempDir()
+		dir := filepath.Join(destRoot, "ro-parent")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("MkdirAll: %v", err)
 		}
@@ -493,16 +594,50 @@ profiles:
 		}
 		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 
-		removed, err := removeExtraneous(target)
-		if err != nil || !removed {
-			t.Fatalf("removeExtraneous = (%v, %v), want (true, nil)", removed, err)
+		// Case 1: removal succeeds, but restoring original 0500 mode fails -> returns removed=true and restore error.
+		calls := 0
+		removed, err := removeExtraneousWithChmod(
+			DeleteOperation{Profile: "p", DestRoot: destRoot, DestPath: target, Kind: KindFile},
+			func(root *os.Root, rel string, mode fs.FileMode) error {
+				calls++
+				if calls == 2 {
+					return errors.New("chmod restore failed")
+				}
+				return root.Chmod(rel, mode)
+			},
+		)
+		if !removed || err == nil || !strings.Contains(err.Error(), "restore permissions") {
+			t.Fatalf("Case 1 removeExtraneousWithChmod = (%v, %v), want removed=true and restore permissions error", removed, err)
 		}
-		info, err := os.Lstat(dir)
-		if err != nil {
-			t.Fatalf("Lstat: %v", err)
+
+		// Case 2: removal fails (non-empty directory) AND restore fails -> both errors reported.
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatalf("Chmod: %v", err)
 		}
-		if info.Mode().Perm() != 0o500 {
-			t.Fatalf("parent mode = %#o, want 0500", info.Mode().Perm())
+		nonEmpty := filepath.Join(dir, "nonempty")
+		if err := os.MkdirAll(nonEmpty, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(nonEmpty, "child.txt"), []byte("c"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+
+		calls = 0
+		removed, err = removeExtraneousWithChmod(
+			DeleteOperation{Profile: "p", DestRoot: destRoot, DestPath: nonEmpty, Kind: KindDir},
+			func(root *os.Root, rel string, mode fs.FileMode) error {
+				calls++
+				if calls == 2 {
+					return errors.New("chmod restore failed")
+				}
+				return root.Chmod(rel, mode)
+			},
+		)
+		if removed || err == nil || !strings.Contains(err.Error(), "delete extraneous") || !strings.Contains(err.Error(), "restore permissions") {
+			t.Fatalf("Case 2 removeExtraneousWithChmod = (%v, %v), want both delete and restore errors", removed, err)
 		}
 	})
 
@@ -526,7 +661,7 @@ profiles:
 				{Profile: "p", SourcePath: "/src/f", DestPath: filepath.Join(tmp, "f"), Kind: KindFile},
 			},
 			Deletions: []DeleteOperation{
-				{Profile: "p", DestPath: staleFile, Kind: KindFile},
+				{Profile: "p", DestRoot: tmp, DestPath: staleFile, Kind: KindFile},
 			},
 		}
 		copier := &mockCopier{
@@ -551,8 +686,8 @@ profiles:
 		delPlan := &Plan{
 			Profiles: []string{"p"},
 			Deletions: []DeleteOperation{
-				{Profile: "p", DestPath: nonEmptyDir, Kind: KindDir},
-				{Profile: "p", DestPath: secondFile, Kind: KindFile},
+				{Profile: "p", DestRoot: tmp, DestPath: nonEmptyDir, Kind: KindDir},
+				{Profile: "p", DestRoot: tmp, DestPath: secondFile, Kind: KindFile},
 			},
 		}
 		delSummary, delErr := NewRunner().Run(ctx, delPlan, copier, RunOptions{FailFast: true})

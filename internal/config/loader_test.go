@@ -727,11 +727,41 @@ profiles:
 		}
 	})
 
-	t.Run("non-boolean delete_extraneous in source entry rejected with line and column", func(t *testing.T) {
-		for _, val := range []string{`"true"`, `1`, `[]`} {
-			yamlCfg := "version: 1\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources:\n      - path: \"~/.ssh\"\n        delete_extraneous: " + val + "\n"
-			_, err := loadFromYAML(t, fakeHome, yamlCfg)
+	t.Run("non-boolean and YAML 1.1 boolean aliases rejected at defaults, profile, and source levels", func(t *testing.T) {
+		for _, val := range []string{`yes`, `on`, `no`, `off`, `"true"`, `"yes"`, `1`, `[]`, `!!bool yes`} {
+			srcYAML := "version: 1\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources:\n      - path: \"~/.ssh\"\n        delete_extraneous: " + val + "\n"
+			_, err := loadFromYAML(t, fakeHome, srcYAML)
 			assertConfigError(t, err, "line 7, column 28: source entry \"delete_extraneous\" must be a boolean")
+
+			defYAML := "version: 1\ndefaults:\n  destination: \"~/B\"\n  delete_extraneous: " + val + "\nprofiles:\n  a:\n    sources: [\"~/.ssh\"]\n"
+			_, err = loadFromYAML(t, fakeHome, defYAML)
+			assertConfigError(t, err, "must be a boolean (true or false)")
+
+			profYAML := "version: 1\nprofiles:\n  a:\n    destination: \"~/B\"\n    delete_extraneous: " + val + "\n    sources: [\"~/.ssh\"]\n"
+			_, err = loadFromYAML(t, fakeHome, profYAML)
+			assertConfigError(t, err, "must be a boolean (true or false)")
+		}
+	})
+
+	t.Run("null delete_extraneous resets to inherited or default value at all levels", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+defaults:
+  destination: "~/B"
+  delete_extraneous: null
+profiles:
+  a:
+    delete_extraneous: null
+    sources:
+      - path: "~/.ssh"
+        delete_extraneous: null
+`
+		cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+		if err != nil {
+			t.Fatalf("LoadFromReader unexpected error: %v", err)
+		}
+		if cfg.Profiles["a"].DeleteExtraneous || cfg.Profiles["a"].Sources[0].DeleteExtraneous {
+			t.Fatalf("expected null delete_extraneous to fall back to false: %+v", cfg.Profiles["a"])
 		}
 	})
 }
