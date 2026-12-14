@@ -534,3 +534,632 @@ profiles:
 		}
 	})
 }
+
+func TestPlannerDeleteExtraneous(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("discovers extraneous files, bottom-up dirs, symlinks, and newly excluded files", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		outsideDir := filepath.Join(home, "outside")
+		destRoot := filepath.Join(home, "Backups")
+
+		for _, d := range []string{
+			filepath.Join(cfgDir, "sub"),
+			outsideDir,
+			filepath.Join(destRoot, ".git"),
+			filepath.Join(destRoot, ".config", "sub"),
+			filepath.Join(destRoot, ".config", "old-dir", "nested"),
+		} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+
+		if err := os.WriteFile(filepath.Join(cfgDir, "keep.txt"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "sub", "keep2.txt"), []byte("k2"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "ignored.log"), []byte("log"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "precious.txt"), []byte("precious"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(cfgDir, "link")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		// Pre-populate backup destination, including destination-root files and extraneous subtree entries.
+		for _, f := range []string{
+			filepath.Join(destRoot, ".git", "HEAD"),
+			filepath.Join(destRoot, "README.md"),
+			filepath.Join(destRoot, ".config", "keep.txt"),
+			filepath.Join(destRoot, ".config", "sub", "keep2.txt"),
+			filepath.Join(destRoot, ".config", "stale.txt"),
+			filepath.Join(destRoot, ".config", "ignored.log"),
+			filepath.Join(destRoot, ".config", "old-dir", "nested", "deep.txt"),
+		} {
+			if err := os.WriteFile(f, []byte("old"), 0o644); err != nil {
+				t.Fatalf("WriteFile(%q): %v", f, err)
+			}
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(destRoot, ".config", "link")); err != nil {
+			t.Fatalf("Symlink existing expected link: %v", err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(destRoot, ".config", "stale-link")); err != nil {
+			t.Fatalf("Symlink stale-link: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+profiles:
+  shell:
+    destination: "~/Backups"
+    delete_extraneous: true
+    exclude:
+      - "**/*.log"
+    sources:
+      - "~/.config"
+`)
+
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan unexpected error: %v", err)
+		}
+		if len(plan.Issues) != 0 {
+			t.Fatalf("unexpected issues: %+v", plan.Issues)
+		}
+
+		gotPaths := make([]string, 0, len(plan.Deletions))
+		for _, del := range plan.Deletions {
+			if !del.FromConfig {
+				t.Fatalf("expected FromConfig=true on %+v", del)
+			}
+			rel, relErr := filepath.Rel(destRoot, del.DestPath)
+			if relErr != nil {
+				t.Fatalf("Rel: %v", relErr)
+			}
+			gotPaths = append(gotPaths, filepath.ToSlash(rel))
+		}
+
+		wantPaths := []string{
+			".config/ignored.log",
+			".config/old-dir/nested/deep.txt",
+			".config/old-dir/nested",
+			".config/old-dir",
+			".config/stale-link",
+			".config/stale.txt",
+		}
+		if !slices.Equal(gotPaths, wantPaths) {
+			t.Fatalf("Deletions = %v, want %v", gotPaths, wantPaths)
+		}
+	})
+
+	t.Run("fail-closed skips deletions when source directory has PlanIssue", func(t *testing.T) {
+		home := t.TempDir()
+		sshDir := filepath.Join(home, ".ssh")
+		locked := filepath.Join(sshDir, "locked")
+		destSSH := filepath.Join(home, "Backups", ".ssh")
+		destMissing := filepath.Join(home, "Backups", "gone-dir")
+		for _, d := range []string{sshDir, destSSH, destMissing} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte("c"), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		makeUnreadableDir(t, locked)
+		if err := os.WriteFile(filepath.Join(destSSH, "stale.txt"), []byte("stale"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destMissing, "keep-safe.txt"), []byte("keep"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: true
+    sources:
+      - "~/.ssh"
+      - "~/gone-dir"
+`)
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan unexpected error: %v", err)
+		}
+		if len(plan.Issues) != 2 {
+			t.Fatalf("expected 2 issues, got %+v", plan.Issues)
+		}
+		if len(plan.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions when source has PlanIssues, got %+v", plan.Deletions)
+		}
+	})
+
+	t.Run("cross-profile protected descendants preserved during single-profile plan", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		workDir := filepath.Join(home, "work")
+		destSub := filepath.Join(home, "Backups", ".config", "sub")
+		for _, d := range []string{cfgDir, workDir, destSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "main.conf"), []byte("m"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destSub, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destSub, "junk.txt"), []byte("j"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "Backups", ".config", "other.txt"), []byte("o"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    delete_extraneous: true
+    exclude:
+      - "**/sub/**"
+    sources:
+      - "~/.config"
+  work:
+    sources:
+      - path: "~/work/secret.conf"
+        dest: ".config/sub/secret.conf"
+`)
+		plan, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{Profiles: []string{"shell"}})
+		if err != nil {
+			t.Fatalf("PlanWithOptions unexpected error: %v", err)
+		}
+
+		got := make([]string, 0, len(plan.Deletions))
+		for _, del := range plan.Deletions {
+			got = append(got, filepath.Base(del.DestPath))
+		}
+		slices.Sort(got)
+		if want := []string{"junk.txt", "other.txt"}; !slices.Equal(got, want) {
+			t.Fatalf("expected only junk.txt and other.txt deleted (protecting secret.conf and sub/), got %v", got)
+		}
+	})
+
+	t.Run("single-file source plans no deletions and CLI DeleteMode overrides config", func(t *testing.T) {
+		home := t.TempDir()
+		dir := filepath.Join(home, "docs")
+		destDir := filepath.Join(home, "Backups", "docs")
+		for _, d := range []string{dir, destDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("z"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "Backups", "unrelated.txt"), []byte("u"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destDir, "extra.txt"), []byte("e"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: false
+    sources:
+      - path: "~/.zshrc"
+        delete_extraneous: true
+      - "~/docs"
+`)
+
+		// Default DeleteModeConfig: file source won't touch Backups/unrelated.txt, dir has delete_extraneous=false.
+		planCfg, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{DeleteMode: DeleteModeConfig})
+		if err != nil {
+			t.Fatalf("Plan DeleteModeConfig: %v", err)
+		}
+		if len(planCfg.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions under DeleteModeConfig, got %+v", planCfg.Deletions)
+		}
+
+		// DeleteModeForce enables extraneous deletion for directory source (FromConfig=false).
+		planForce, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{DeleteMode: DeleteModeForce})
+		if err != nil {
+			t.Fatalf("Plan DeleteModeForce: %v", err)
+		}
+		if len(planForce.Deletions) != 1 || planForce.Deletions[0].DestPath != filepath.Join(destDir, "extra.txt") || planForce.Deletions[0].FromConfig {
+			t.Fatalf("unexpected DeleteModeForce deletions: %+v", planForce.Deletions)
+		}
+
+		// DeleteModeDisable disables deletion even when config sets true.
+		cfgEnabled := loadTestConfig(t, home, `
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: true
+    sources: ["~/docs"]
+`)
+		planDisabled, err := NewPlanner().PlanWithOptions(ctx, cfgEnabled, PlanOptions{DeleteMode: DeleteModeDisable})
+		if err != nil {
+			t.Fatalf("Plan DeleteModeDisable: %v", err)
+		}
+		if len(planDisabled.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions under DeleteModeDisable, got %+v", planDisabled.Deletions)
+		}
+	})
+
+	t.Run("does not register destination root itself when source is home directory", func(t *testing.T) {
+		home := t.TempDir()
+		extDest := filepath.Join(t.TempDir(), "vault")
+		if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("z"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(extDest, ".git"), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(extDest, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(extDest, "README.md"), []byte("readme"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		yamlCfg := `
+version: 1
+profiles:
+  full:
+    destination: "` + extDest + `"
+    delete_extraneous: true
+    sources:
+      - "~"
+`
+		cfg := loadTestConfig(t, home, yamlCfg)
+		plan, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{DeleteMode: DeleteModeForce})
+		if err != nil {
+			t.Fatalf("PlanWithOptions unexpected error: %v", err)
+		}
+		if len(plan.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions at destination root for source ~, got %+v", plan.Deletions)
+		}
+	})
+
+	t.Run("detects physical collision through symlinked destination ancestor even with deletion disabled", func(t *testing.T) {
+		home := t.TempDir()
+		dirA := filepath.Join(home, "dirA")
+		dirB := filepath.Join(home, "dirB")
+		destRoot := filepath.Join(home, "Backups")
+		for _, d := range []string{filepath.Join(dirA, "sub"), dirB, filepath.Join(destRoot, "merged"), filepath.Join(destRoot, "other")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dirA, "sub", "config"), []byte("a"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dirB, "config"), []byte("b"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(destRoot, "other"), filepath.Join(destRoot, "merged", "sub")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: false
+    sources:
+      - path: "~/dirA"
+        dest: "merged"
+      - path: "~/dirB"
+        dest: "other"
+`)
+		_, err := NewPlanner().Plan(ctx, cfg, nil)
+		var usageErr *UsageError
+		if !errors.As(err, &usageErr) {
+			t.Fatalf("expected *UsageError for physical symlink ancestor collision, got %T (%v)", err, err)
+		}
+		if !strings.Contains(err.Error(), "destination collision") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("refuses to scan extraneous files through symlinked backup ancestor", func(t *testing.T) {
+		home := t.TempDir()
+		srcDir := filepath.Join(home, ".config", "app")
+		outside := filepath.Join(home, "outside")
+		outsideApp := filepath.Join(outside, "app")
+		destRoot := filepath.Join(home, "Backups")
+		for _, d := range []string{srcDir, outsideApp, destRoot} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "keep.conf"), []byte("keep"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		outsideSecret := filepath.Join(outsideApp, "outside-secret.txt")
+		if err := os.WriteFile(outsideSecret, []byte("precious"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(destRoot, ".config")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+profiles:
+  p:
+    destination: "~/Backups"
+    delete_extraneous: true
+    sources:
+      - "~/.config/app"
+`)
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan unexpected error: %v", err)
+		}
+		if len(plan.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions through symlinked backup ancestor, got %+v", plan.Deletions)
+		}
+		if len(plan.Issues) != 1 || !strings.Contains(plan.Issues[0].Err.Error(), "symlinked backup path") {
+			t.Fatalf("expected 1 PlanIssue mentioning symlinked backup path, got %+v", plan.Issues)
+		}
+		if _, err := os.Stat(outsideSecret); err != nil {
+			t.Fatalf("expected outside file untouched, err=%v", err)
+		}
+	})
+
+	t.Run("suppresses shared managed root pruning when another profile hits PlanIssue", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		lockedDir := filepath.Join(cfgDir, "locked")
+		otherDir := filepath.Join(home, "other")
+		destCfg := filepath.Join(home, "Backups", ".config")
+		destOther := filepath.Join(home, "Backups", "other")
+
+		for _, d := range []string{cfgDir, otherDir, filepath.Join(destCfg, "locked"), destOther} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "keep.conf"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(otherDir, "keep.txt"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		makeUnreadableDir(t, lockedDir)
+
+		for _, f := range []string{
+			filepath.Join(destCfg, "locked", "old.txt"),
+			filepath.Join(destCfg, "stale.txt"),
+			filepath.Join(destOther, "extra.txt"),
+		} {
+			if err := os.WriteFile(f, []byte("old"), 0o644); err != nil {
+				t.Fatalf("WriteFile(%q): %v", f, err)
+			}
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+  sources:
+    - "~/.config"
+profiles:
+  alpha:
+    delete_extraneous: true
+    exclude:
+      - "**/locked/**"
+    sources:
+      - "~/other"
+  beta:
+    delete_extraneous: false
+`)
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan unexpected error: %v", err)
+		}
+		if len(plan.Issues) != 1 {
+			t.Fatalf("expected 1 PlanIssue from beta walking locked/, got %+v", plan.Issues)
+		}
+		if len(plan.Deletions) != 1 || plan.Deletions[0].DestPath != filepath.Join(destOther, "extra.txt") {
+			t.Fatalf("expected only unrelated ~/other/extra.txt deleted (and ~/.config suppressed), got %+v", plan.Deletions)
+		}
+	})
+
+	t.Run("preserves ancestors of absent protected destinations while pruning unowned children", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		workDir := filepath.Join(home, "work")
+		destSub := filepath.Join(home, "Backups", ".config", "sub")
+		destEmptyNested := filepath.Join(destSub, "empty_nested")
+
+		for _, d := range []string{cfgDir, workDir, destEmptyNested} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "main.conf"), []byte("m"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		// Notice destSub/secret.conf does NOT exist yet on disk.
+		if err := os.WriteFile(filepath.Join(destSub, "junk.txt"), []byte("j"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    delete_extraneous: true
+    exclude:
+      - "**/sub/**"
+    sources:
+      - "~/.config"
+  work:
+    sources:
+      - path: "~/work/secret.conf"
+        dest: ".config/sub/secret.conf"
+`)
+
+		// Single-profile plan for shell must prune junk.txt & empty_nested, while keeping sub/.
+		planShell, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{Profiles: []string{"shell"}})
+		if err != nil {
+			t.Fatalf("PlanWithOptions(shell): %v", err)
+		}
+		got := make([]string, 0, len(planShell.Deletions))
+		for _, del := range planShell.Deletions {
+			got = append(got, filepath.Base(del.DestPath))
+		}
+		if want := []string{"empty_nested", "junk.txt"}; !slices.Equal(got, want) {
+			t.Fatalf("single-profile deletions = %v, want %v (sub/ ancestor must remain protected)", got, want)
+		}
+
+		// Multi-profile plan must also retain sub/ so work can write secret.conf without ENOTEMPTY.
+		planAll, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan(all): %v", err)
+		}
+		gotAll := make([]string, 0, len(planAll.Deletions))
+		for _, del := range planAll.Deletions {
+			gotAll = append(gotAll, filepath.Base(del.DestPath))
+		}
+		if want := []string{"empty_nested", "junk.txt"}; !slices.Equal(gotAll, want) {
+			t.Fatalf("multi-profile deletions = %v, want %v (sub/ ancestor must remain protected)", gotAll, want)
+		}
+	})
+
+	t.Run("protects physical target when untargeted profile writes through symlinked ancestor", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		workDir := filepath.Join(home, "work")
+		destCfg := filepath.Join(home, "Backups", ".config")
+		destActual := filepath.Join(destCfg, "actual")
+
+		for _, d := range []string{cfgDir, workDir, destActual} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "main.conf"), []byte("m"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destActual, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destActual, "junk.txt"), []byte("j"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(destActual, filepath.Join(destCfg, "shared")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    delete_extraneous: true
+    exclude:
+      - "**/shared"
+      - "**/actual/**"
+    sources:
+      - "~/.config"
+  work:
+    sources:
+      - path: "~/work/secret.conf"
+        dest: ".config/shared/secret.conf"
+`)
+		plan, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{Profiles: []string{"shell"}})
+		if err != nil {
+			t.Fatalf("PlanWithOptions: %v", err)
+		}
+		got := make([]string, 0, len(plan.Deletions))
+		for _, del := range plan.Deletions {
+			got = append(got, filepath.Base(del.DestPath))
+		}
+		if want := []string{"junk.txt", "shared"}; !slices.Equal(got, want) {
+			t.Fatalf("deletions = %v, want %v (actual/secret.conf and actual/ must remain protected)", got, want)
+		}
+	})
+
+	t.Run("suppresses physical overlap pruning when another profile hits PlanIssue through symlink", func(t *testing.T) {
+		home := t.TempDir()
+		actualSrc := filepath.Join(home, ".config", "actual")
+		destCfg := filepath.Join(home, "Backups", ".config")
+		destActual := filepath.Join(destCfg, "actual")
+
+		for _, d := range []string{actualSrc, destActual} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(actualSrc, "keep.conf"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destActual, "stale.txt"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(destActual, filepath.Join(destCfg, "shared")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  alpha:
+    delete_extraneous: true
+    sources:
+      - "~/.config/actual"
+  beta:
+    sources:
+      - path: "~/missing-item"
+        dest: ".config/shared/item"
+`)
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if len(plan.Issues) != 1 {
+			t.Fatalf("expected 1 PlanIssue from beta, got %+v", plan.Issues)
+		}
+		if len(plan.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions for alpha when beta failed through shared symlink, got %+v", plan.Deletions)
+		}
+	})
+}

@@ -6,14 +6,20 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 
 	"github.com/EndlessTrax/kura/internal/fsutil"
 	"github.com/EndlessTrax/kura/internal/macos"
 )
 
-const defaultDirMode fs.FileMode = 0o750
+const (
+	defaultDirMode fs.FileMode = 0o750
+	chmodModeMask  fs.FileMode = fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+)
 
 // RuntimeError indicates one or more runtime failures occurred during planning
 // or execution (mapped to CLI exit code 1).
@@ -49,6 +55,13 @@ type OperationResult struct {
 	Err       error
 }
 
+// DeleteResult records the outcome of a single planned extraneous deletion.
+type DeleteResult struct {
+	Operation DeleteOperation
+	DryRun    bool
+	Err       error
+}
+
 // OperationError records a failed operation or planning issue for reporting.
 type OperationError struct {
 	Profile    string
@@ -59,25 +72,28 @@ type OperationError struct {
 
 // ProfileSummary aggregates counts for a single profile in a run.
 type ProfileSummary struct {
-	Profile  string
-	Planned  int
-	Copied   int
-	Cloned   int
-	Streamed int
-	Symlinks int
-	Dirs     int
-	Skipped  int
-	Errors   int
+	Profile        string
+	Planned        int
+	PlannedDeletes int
+	Copied         int
+	Cloned         int
+	Streamed       int
+	Symlinks       int
+	Dirs           int
+	Deleted        int
+	Skipped        int
+	Errors         int
 }
 
 // Summary holds complete execution metrics, per-profile breakdowns, skips, and errors.
 type Summary struct {
-	DryRun   bool
-	Aborted  bool
-	Profiles []ProfileSummary
-	Results  []OperationResult
-	Skipped  []SkippedEntry
-	Errors   []OperationError
+	DryRun        bool
+	Aborted       bool
+	Profiles      []ProfileSummary
+	Results       []OperationResult
+	DeleteResults []DeleteResult
+	Skipped       []SkippedEntry
+	Errors        []OperationError
 }
 
 // HasErrors reports whether any runtime errors or planning issues were recorded.
@@ -113,9 +129,16 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		stats.ensure(skip.Profile).Skipped++
 	}
 
+	var failedPhysical []string
+	var failedRaw []string
+
 	for _, issue := range plan.Issues {
 		stats.ensure(issue.Profile).Errors++
 		summary.Errors = append(summary.Errors, OperationError(issue))
+		if issue.DestPath != "" {
+			failedPhysical = append(failedPhysical, physicalDestPath(issue.DestPath))
+			failedRaw = append(failedRaw, filepath.Clean(issue.DestPath))
+		}
 		if opts.FailFast {
 			summary.Aborted = true
 			summary.Profiles = stats.finalize()
@@ -154,6 +177,8 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 
 			opErr = macos.AnnotateTCCError(op.DestPath, opErr)
 			ps.Errors++
+			failedPhysical = append(failedPhysical, physicalDestPath(op.DestPath))
+			failedRaw = append(failedRaw, filepath.Clean(op.DestPath))
 			summary.Results = append(summary.Results, OperationResult{
 				Operation: op,
 				Method:    method,
@@ -183,6 +208,76 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		})
 	}
 
+	for _, del := range plan.Deletions {
+		if err := ctx.Err(); err != nil {
+			summary.Aborted = true
+			summary.Profiles = stats.finalize()
+			return summary, err
+		}
+
+		ps := stats.ensure(del.Profile)
+		ps.Planned++
+		ps.PlannedDeletes++
+
+		if opts.DryRun {
+			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
+				Operation: del,
+				DryRun:    true,
+			})
+			continue
+		}
+
+		if overlapsFailedSubtree(del, failedPhysical, failedRaw) {
+			ps.Skipped++
+			summary.Skipped = append(summary.Skipped, SkippedEntry{
+				Profile:  del.Profile,
+				DestPath: del.DestPath,
+				Reason:   SkipCopyFailed,
+				Detail:   "skipped deletion due to failed backup operation in subtree",
+			})
+			continue
+		}
+
+		removed, delErr := removeExtraneous(del)
+		if removed {
+			ps.Deleted++
+		}
+		if delErr != nil {
+			if errors.Is(delErr, context.Canceled) || errors.Is(delErr, context.DeadlineExceeded) {
+				summary.Aborted = true
+				summary.Profiles = stats.finalize()
+				return summary, delErr
+			}
+
+			delErr = macos.AnnotateTCCError(del.DestPath, delErr)
+			ps.Errors++
+			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
+				Operation: del,
+				Err:       delErr,
+			})
+			summary.Errors = append(summary.Errors, OperationError{
+				Profile:  del.Profile,
+				DestPath: del.DestPath,
+				Err:      delErr,
+			})
+			if opts.FailFast {
+				summary.Aborted = true
+				summary.Profiles = stats.finalize()
+				return summary, &RuntimeError{
+					Count: len(summary.Errors),
+					Err:   delErr,
+				}
+			}
+			continue
+		}
+
+		if removed {
+			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
+				Operation: del,
+			})
+		}
+	}
+
 	summary.Profiles = stats.finalize()
 	if summary.HasErrors() {
 		return summary, &RuntimeError{
@@ -192,6 +287,156 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	}
 
 	return summary, nil
+}
+
+func overlapsFailedSubtree(del DeleteOperation, failedPhysical, failedRaw []string) bool {
+	if len(failedPhysical) == 0 && len(failedRaw) == 0 {
+		return false
+	}
+
+	canonSubtree := physicalDestPath(filepath.Dir(del.DestPath))
+	if del.ManagedRoot != "" {
+		canonSubtree = lexicalCanonicalPath(del.DestRoot, del.ManagedRoot)
+	}
+	if overlapsAnyPath(canonSubtree, failedPhysical) {
+		return true
+	}
+
+	for _, raw := range failedRaw {
+		if raw == "" {
+			continue
+		}
+		if del.DestRoot != "" {
+			lex := lexicalCanonicalPath(del.DestRoot, raw)
+			if isCleanSubpath(canonSubtree, lex) || isCleanSubpath(lex, canonSubtree) {
+				return true
+			}
+			continue
+		}
+		lexSubtree := filepath.Clean(filepath.Dir(del.DestPath))
+		if del.ManagedRoot != "" {
+			lexSubtree = filepath.Clean(del.ManagedRoot)
+		}
+		if isCleanSubpath(lexSubtree, raw) || isCleanSubpath(raw, lexSubtree) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func removeExtraneous(del DeleteOperation) (bool, error) {
+	return removeExtraneousWithChmod(del, func(root *os.Root, rel string, mode fs.FileMode) error {
+		return root.Chmod(rel, mode)
+	})
+}
+
+func removeExtraneousWithChmod(
+	del DeleteOperation,
+	chmodFn func(root *os.Root, rel string, mode fs.FileMode) error,
+) (bool, error) {
+	var rootPath, relPath string
+	if del.DestRoot != "" {
+		rel, ok := segmentRelative(del.DestRoot, del.DestPath)
+		if !ok || rel == "." || rel == "" {
+			return false, fmt.Errorf("refusing to delete %q outside destination root %q", del.DestPath, del.DestRoot)
+		}
+		rootPath = del.DestRoot
+		relPath = filepath.ToSlash(rel)
+	} else {
+		if strings.TrimSpace(del.DestPath) == "" {
+			return false, fmt.Errorf("delete destination path cannot be empty")
+		}
+		cleaned := filepath.Clean(del.DestPath)
+		base := filepath.Base(cleaned)
+		if base == "" || base == "." || base == string(filepath.Separator) {
+			return false, fmt.Errorf("invalid delete destination path %q", del.DestPath)
+		}
+		rootPath = filepath.Dir(cleaned)
+		relPath = base
+	}
+
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("open destination root %q: %w", rootPath, err)
+	}
+	defer func() {
+		_ = root.Close()
+	}()
+
+	segs := strings.Split(relPath, "/")
+	cur := ""
+	for i := 0; i < len(segs)-1; i++ {
+		if cur == "" {
+			cur = segs[i]
+		} else {
+			cur += "/" + segs[i]
+		}
+		fi, statErr := root.Lstat(cur)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return false, nil
+			}
+			ancFull := filepath.Join(rootPath, filepath.FromSlash(cur))
+			return false, fmt.Errorf("stat backup ancestor %q: %w", ancFull, statErr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			ancFull := filepath.Join(rootPath, filepath.FromSlash(cur))
+			return false, fmt.Errorf("refusing to delete %q through symlinked backup ancestor %q", del.DestPath, ancFull)
+		}
+	}
+
+	err = root.Remove(relPath)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) {
+		parentRel := path.Dir(relPath)
+		canChmodParent := parentRel != "." || del.DestRoot == ""
+		if canChmodParent {
+			parentInfo, statErr := root.Lstat(parentRel)
+			if statErr == nil && parentInfo.IsDir() && parentInfo.Mode()&os.ModeSymlink == 0 && parentInfo.Mode().Perm()&0o200 == 0 {
+				origMode := parentInfo.Mode() & chmodModeMask
+				if chErr := chmodFn(root, parentRel, origMode|0o200); chErr == nil {
+					retryErr := root.Remove(relPath)
+					restoreErr := chmodFn(root, parentRel, origMode)
+
+					parentFull := rootPath
+					if parentRel != "." {
+						parentFull = filepath.Join(rootPath, filepath.FromSlash(parentRel))
+					}
+
+					switch {
+					case retryErr == nil:
+						if restoreErr != nil {
+							return true, fmt.Errorf("restore permissions on %q after deleting %q: %w", parentFull, del.DestPath, restoreErr)
+						}
+						return true, nil
+					case errors.Is(retryErr, os.ErrNotExist):
+						if restoreErr != nil {
+							return false, fmt.Errorf("restore permissions on %q: %w", parentFull, restoreErr)
+						}
+						return false, nil
+					default:
+						delWrapped := fmt.Errorf("delete extraneous %q: %w", del.DestPath, retryErr)
+						if restoreErr != nil {
+							return false, errors.Join(delWrapped, fmt.Errorf("restore permissions on %q: %w", parentFull, restoreErr))
+						}
+						return false, delWrapped
+					}
+				}
+			}
+		}
+	}
+
+	return false, fmt.Errorf("delete extraneous %q: %w", del.DestPath, err)
 }
 
 func executeOperation(ctx context.Context, op Operation, copier fsutil.Copier) (fsutil.CopyMethod, error) {
