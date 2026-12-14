@@ -213,10 +213,10 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 				return nil, err
 			}
 			if len(plan.Issues) > issuesBefore {
-				failedSubtrees = append(failedSubtrees, lexicalCanonicalPath(prof.Destination, src.DestPath))
+				failedSubtrees = appendDestVariants(failedSubtrees, prof.Destination, src.DestPath)
 				for _, issue := range plan.Issues[issuesBefore:] {
 					if issue.DestPath != "" {
-						failedSubtrees = append(failedSubtrees, lexicalCanonicalPath(prof.Destination, issue.DestPath))
+						failedSubtrees = appendDestVariants(failedSubtrees, prof.Destination, issue.DestPath)
 					}
 				}
 			}
@@ -616,15 +616,26 @@ func physicalDestKey(absPath string) string {
 
 func lexicalCanonicalPath(profDest, absPath string) string {
 	if profDest != "" {
-		if rel, ok := segmentRelative(profDest, absPath); ok {
-			base := canonicalizeFallback(profDest)
-			if rel == "." {
-				return base
+		base := canonicalizeFallback(profDest)
+		for _, root := range []string{profDest, base} {
+			if rel, ok := segmentRelative(root, absPath); ok {
+				if rel == "." {
+					return base
+				}
+				return filepath.Join(base, rel)
 			}
-			return filepath.Join(base, rel)
 		}
 	}
 	return canonicalizeFallback(absPath)
+}
+
+func appendDestVariants(dst []string, profDest, destPath string) []string {
+	lex := lexicalCanonicalPath(profDest, destPath)
+	dst = append(dst, lex)
+	if phys := physicalDestPath(destPath); !strings.EqualFold(phys, lex) {
+		dst = append(dst, phys)
+	}
+	return dst
 }
 
 func lexicalDestKey(profDest, absPath string) string {
@@ -724,7 +735,7 @@ func collectAllConfiguredDests(cfg *config.ResolvedConfig) []string {
 	for _, name := range cfg.ProfileNames() {
 		prof := cfg.Profiles[name]
 		for _, src := range prof.Sources {
-			all = append(all, lexicalCanonicalPath(prof.Destination, src.DestPath))
+			all = appendDestVariants(all, prof.Destination, src.DestPath)
 		}
 	}
 	return all

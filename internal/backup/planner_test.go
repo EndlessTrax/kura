@@ -1044,7 +1044,7 @@ profiles:
 			t.Fatalf("single-profile deletions = %v, want %v (sub/ ancestor must remain protected)", got, want)
 		}
 
-		// Multi-profile plan must also keep sub/ unprotected-from-deletion? No, kept protected so work can write secret.conf.
+		// Multi-profile plan must also retain sub/ so work can write secret.conf without ENOTEMPTY.
 		planAll, err := NewPlanner().Plan(ctx, cfg, nil)
 		if err != nil {
 			t.Fatalf("Plan(all): %v", err)
@@ -1055,6 +1055,111 @@ profiles:
 		}
 		if want := []string{"empty_nested", "junk.txt"}; !slices.Equal(gotAll, want) {
 			t.Fatalf("multi-profile deletions = %v, want %v (sub/ ancestor must remain protected)", gotAll, want)
+		}
+	})
+
+	t.Run("protects physical target when untargeted profile writes through symlinked ancestor", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		workDir := filepath.Join(home, "work")
+		destCfg := filepath.Join(home, "Backups", ".config")
+		destActual := filepath.Join(destCfg, "actual")
+
+		for _, d := range []string{cfgDir, workDir, destActual} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "main.conf"), []byte("m"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destActual, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destActual, "junk.txt"), []byte("j"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(destActual, filepath.Join(destCfg, "shared")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    delete_extraneous: true
+    exclude:
+      - "**/shared"
+      - "**/actual/**"
+    sources:
+      - "~/.config"
+  work:
+    sources:
+      - path: "~/work/secret.conf"
+        dest: ".config/shared/secret.conf"
+`)
+		plan, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{Profiles: []string{"shell"}})
+		if err != nil {
+			t.Fatalf("PlanWithOptions: %v", err)
+		}
+		got := make([]string, 0, len(plan.Deletions))
+		for _, del := range plan.Deletions {
+			got = append(got, filepath.Base(del.DestPath))
+		}
+		if want := []string{"junk.txt", "shared"}; !slices.Equal(got, want) {
+			t.Fatalf("deletions = %v, want %v (actual/secret.conf and actual/ must remain protected)", got, want)
+		}
+	})
+
+	t.Run("suppresses physical overlap pruning when another profile hits PlanIssue through symlink", func(t *testing.T) {
+		home := t.TempDir()
+		actualSrc := filepath.Join(home, ".config", "actual")
+		destCfg := filepath.Join(home, "Backups", ".config")
+		destActual := filepath.Join(destCfg, "actual")
+
+		for _, d := range []string{actualSrc, destActual} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(actualSrc, "keep.conf"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(destActual, "stale.txt"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.Symlink(destActual, filepath.Join(destCfg, "shared")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  alpha:
+    delete_extraneous: true
+    sources:
+      - "~/.config/actual"
+  beta:
+    sources:
+      - path: "~/missing-item"
+        dest: ".config/shared/item"
+`)
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if len(plan.Issues) != 1 {
+			t.Fatalf("expected 1 PlanIssue from beta, got %+v", plan.Issues)
+		}
+		if len(plan.Deletions) != 0 {
+			t.Fatalf("expected 0 deletions for alpha when beta failed through shared symlink, got %+v", plan.Deletions)
 		}
 	})
 }

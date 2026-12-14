@@ -855,4 +855,64 @@ profiles:
 			t.Fatalf("expected junk.txt pruned inside sub/, err=%v", err)
 		}
 	})
+
+	t.Run("skips deletions on lexical overlap when failed operation traverses symlink outside destination", func(t *testing.T) {
+		destRoot := t.TempDir()
+		canonDestRoot, err := filepath.EvalSymlinks(destRoot)
+		if err != nil {
+			t.Fatalf("EvalSymlinks: %v", err)
+		}
+		outsideSub := filepath.Join(t.TempDir(), "outside-sub")
+		appDir := filepath.Join(destRoot, "app")
+		otherDir := filepath.Join(destRoot, "other")
+		for _, d := range []string{outsideSub, appDir, otherDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.Symlink(outsideSub, filepath.Join(appDir, "sub")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		oldBackup := filepath.Join(appDir, "old.conf")
+		if err := os.WriteFile(oldBackup, []byte("keep-safe"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		otherExtra := filepath.Join(otherDir, "extra.txt")
+		if err := os.WriteFile(otherExtra, []byte("drop"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		// Failed op sits under /private/.../app/sub/new.conf while del.DestRoot uses /var/.../destRoot.
+		failedDest := filepath.Join(canonDestRoot, "app", "sub", "new.conf")
+		plan := &Plan{
+			Profiles: []string{"p"},
+			Operations: []Operation{
+				{Profile: "p", SourcePath: "/src/new.conf", DestPath: failedDest, Kind: KindFile},
+			},
+			Deletions: []DeleteOperation{
+				{Profile: "p", DestRoot: destRoot, ManagedRoot: appDir, DestPath: oldBackup, Kind: KindFile},
+				{Profile: "p", DestRoot: destRoot, ManagedRoot: otherDir, DestPath: otherExtra, Kind: KindFile},
+			},
+		}
+		copier := &mockCopier{
+			onFile: func(_ context.Context, _, _ string) (fsutil.CopyMethod, error) {
+				return "", errors.New("copy failed across symlink")
+			},
+		}
+
+		summary, runErr := NewRunner().Run(ctx, plan, copier, RunOptions{FailFast: false})
+		var rtErr *RuntimeError
+		if !errors.As(runErr, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", runErr, runErr)
+		}
+		if _, statErr := os.Stat(oldBackup); statErr != nil {
+			t.Fatalf("expected oldBackup preserved via lexical overlap guard, err=%v", statErr)
+		}
+		if _, statErr := os.Stat(otherExtra); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected unrelated otherExtra deleted, err=%v", statErr)
+		}
+		if summary.Profiles[0].Deleted != 1 || summary.Profiles[0].Skipped != 1 {
+			t.Fatalf("unexpected profile counts: %+v", summary.Profiles[0])
+		}
+	})
 }
