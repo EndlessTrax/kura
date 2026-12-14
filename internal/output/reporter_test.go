@@ -241,6 +241,48 @@ func TestPrintBackupSummaryHumanAndJSON(t *testing.T) {
 			t.Fatalf("expected totals.deleted=1 in JSON: %v", parsed)
 		}
 	})
+
+	t.Run("skipped deletion without SourcePath uses DestPath in verbose and omits source_path in JSON", func(t *testing.T) {
+		skipSummary := &backup.Summary{
+			Profiles: []backup.ProfileSummary{{Profile: "shell", Skipped: 1}},
+			Skipped: []backup.SkippedEntry{
+				{
+					Profile:  "shell",
+					DestPath: "/dst/app/old.conf",
+					Reason:   backup.SkipCopyFailed,
+					Detail:   "skipped deletion due to failed backup operation in subtree",
+				},
+			},
+		}
+
+		var out, errOut bytes.Buffer
+		if err := NewReporter(&out, &errOut, Options{Verbose: true}).PrintBackupSummary(skipSummary); err != nil {
+			t.Fatalf("PrintBackupSummary verbose: %v", err)
+		}
+		if !strings.Contains(out.String(), "[skip:copy_failed] (shell) /dst/app/old.conf") {
+			t.Fatalf("stdout missing DestPath skip fallback: %q", out.String())
+		}
+
+		out.Reset()
+		if err := NewReporter(&out, &errOut, Options{JSON: true, Verbose: true}).PrintBackupSummary(skipSummary); err != nil {
+			t.Fatalf("PrintBackupSummary JSON: %v", err)
+		}
+		parsed := mustUnmarshalJSON(t, out.String())
+		skippedList, ok := parsed["skipped"].([]any)
+		if !ok || len(skippedList) != 1 {
+			t.Fatalf("unexpected skipped JSON: %v", parsed)
+		}
+		item, ok := skippedList[0].(map[string]any)
+		if !ok {
+			t.Fatalf("expected skipped entry object, got %T", skippedList[0])
+		}
+		if _, hasSrc := item["source_path"]; hasSrc {
+			t.Fatalf("expected source_path omitted when empty, got %v", item)
+		}
+		if item["dest_path"] != "/dst/app/old.conf" {
+			t.Fatalf("expected dest_path in skipped JSON, got %v", item)
+		}
+	})
 }
 
 func TestPrintListValidationInitVersionAndError(t *testing.T) {

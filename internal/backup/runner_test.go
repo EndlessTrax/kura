@@ -698,4 +698,161 @@ profiles:
 			t.Fatalf("secondFile should remain untouched after FailFast delete error: %v", statErr)
 		}
 	})
+
+	t.Run("skips deletions in subtrees with copy failures while deleting unrelated subtrees", func(t *testing.T) {
+		home := t.TempDir()
+		appDir := filepath.Join(home, ".config", "app")
+		unrelatedDir := filepath.Join(home, ".config", "unrelated")
+		destApp := filepath.Join(home, "Backups", ".config", "app")
+		destUnrelated := filepath.Join(home, "Backups", ".config", "unrelated")
+
+		for _, d := range []string{appDir, unrelatedDir, destApp, destUnrelated} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+
+		// Simulate old.conf renamed to new.conf where copying new.conf fails across shared profiles.
+		newConf := filepath.Join(appDir, "new.conf")
+		if err := os.WriteFile(newConf, []byte("new"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(unrelatedDir, "keep.txt"), []byte("keep"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		oldBackup := filepath.Join(destApp, "old.conf")
+		if err := os.WriteFile(oldBackup, []byte("only-backup"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		unrelatedExtra := filepath.Join(destUnrelated, "extra.txt")
+		if err := os.WriteFile(unrelatedExtra, []byte("extra"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg, err := config.LoadFromReader(strings.NewReader(`
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  alpha:
+    delete_extraneous: true
+    sources:
+      - "~/.config/app"
+      - "~/.config/unrelated"
+  beta:
+    delete_extraneous: false
+    sources:
+      - path: "~/.config/app/new.conf"
+        dest: ".config/app/new.conf"
+`), config.LoadOptions{ConfigPath: "copy-fail.yaml", HomeDir: home})
+		if err != nil {
+			t.Fatalf("LoadFromReader: %v", err)
+		}
+
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		if len(plan.Deletions) != 2 {
+			t.Fatalf("expected 2 planned deletions, got %+v", plan.Deletions)
+		}
+
+		copier := &mockCopier{
+			onFile: func(_ context.Context, src, dst string) (fsutil.CopyMethod, error) {
+				if src == newConf {
+					return "", errors.New("simulated read error")
+				}
+				return fsutil.NewDarwinCopier().CopyFile(ctx, src, dst)
+			},
+		}
+
+		summary, runErr := NewRunner().Run(ctx, plan, copier, RunOptions{FailFast: false})
+		var rtErr *RuntimeError
+		if !errors.As(runErr, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", runErr, runErr)
+		}
+
+		// oldBackup must NOT be deleted because copying new.conf in the same subtree failed.
+		if _, err := os.Stat(oldBackup); err != nil {
+			t.Fatalf("expected oldBackup preserved when copy in subtree failed, err=%v", err)
+		}
+		// unrelatedExtra MUST still be deleted.
+		if _, err := os.Stat(unrelatedExtra); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected unrelatedExtra deleted, err=%v", err)
+		}
+
+		var skippedOld bool
+		for _, sk := range summary.Skipped {
+			if sk.Reason == SkipCopyFailed && sk.DestPath == oldBackup {
+				skippedOld = true
+			}
+		}
+		if !skippedOld {
+			t.Fatalf("expected SkipCopyFailed entry for %q, got %+v", oldBackup, summary.Skipped)
+		}
+		if summary.Profiles[0].Deleted != 1 || summary.Profiles[0].Skipped != 1 {
+			t.Fatalf("unexpected alpha profile counts: %+v", summary.Profiles[0])
+		}
+	})
+
+	t.Run("end-to-end preserves ancestor of absent protected destination when both profiles run", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		workDir := filepath.Join(home, "work")
+		destSub := filepath.Join(home, "Backups", ".config", "sub")
+
+		for _, d := range []string{cfgDir, workDir, destSub} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "main.conf"), []byte("m"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "secret.conf"), []byte("secret"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		junk := filepath.Join(destSub, "junk.txt")
+		if err := os.WriteFile(junk, []byte("junk"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg, err := config.LoadFromReader(strings.NewReader(`
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    delete_extraneous: true
+    exclude:
+      - "**/sub/**"
+    sources:
+      - "~/.config"
+  work:
+    sources:
+      - path: "~/work/secret.conf"
+        dest: ".config/sub/secret.conf"
+`), config.LoadOptions{ConfigPath: "absent-ancestor.yaml", HomeDir: home})
+		if err != nil {
+			t.Fatalf("LoadFromReader: %v", err)
+		}
+
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		summary, err := NewRunner().Run(ctx, plan, fsutil.NewDarwinCopier(), RunOptions{})
+		if err != nil {
+			t.Fatalf("Run unexpected error: %v", err)
+		}
+		if summary.HasErrors() {
+			t.Fatalf("unexpected summary errors: %+v", summary.Errors)
+		}
+		if _, err := os.Stat(filepath.Join(destSub, "secret.conf")); err != nil {
+			t.Fatalf("expected secret.conf backed up into retained sub/, err=%v", err)
+		}
+		if _, err := os.Stat(junk); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected junk.txt pruned inside sub/, err=%v", err)
+		}
+	})
 }

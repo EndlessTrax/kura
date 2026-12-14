@@ -171,7 +171,7 @@ type jsonDeleteResult struct {
 
 type jsonSkippedEntry struct {
 	Profile    string `json:"profile"`
-	SourcePath string `json:"source_path"`
+	SourcePath string `json:"source_path,omitempty"`
 	DestPath   string `json:"dest_path,omitempty"`
 	Reason     string `json:"reason"`
 	Detail     string `json:"detail,omitempty"`
@@ -316,7 +316,11 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 
 		if r.opts.Verbose {
 			for _, sk := range summary.Skipped {
-				if _, err := fmt.Fprintf(r.out, "  [skip:%s] (%s) %s (%s)\n", sk.Reason, sk.Profile, sk.SourcePath, sk.Detail); err != nil {
+				target := sk.SourcePath
+				if target == "" {
+					target = sk.DestPath
+				}
+				if _, err := fmt.Fprintf(r.out, "  [skip:%s] (%s) %s (%s)\n", sk.Reason, sk.Profile, target, sk.Detail); err != nil {
 					return err
 				}
 			}

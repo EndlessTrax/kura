@@ -129,9 +129,14 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		stats.ensure(skip.Profile).Skipped++
 	}
 
+	var failedSubtrees []string
+
 	for _, issue := range plan.Issues {
 		stats.ensure(issue.Profile).Errors++
 		summary.Errors = append(summary.Errors, OperationError(issue))
+		if issue.DestPath != "" {
+			failedSubtrees = append(failedSubtrees, physicalDestPath(issue.DestPath))
+		}
 		if opts.FailFast {
 			summary.Aborted = true
 			summary.Profiles = stats.finalize()
@@ -170,6 +175,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 
 			opErr = macos.AnnotateTCCError(op.DestPath, opErr)
 			ps.Errors++
+			failedSubtrees = append(failedSubtrees, physicalDestPath(op.DestPath))
 			summary.Results = append(summary.Results, OperationResult{
 				Operation: op,
 				Method:    method,
@@ -216,6 +222,23 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 				DryRun:    true,
 			})
 			continue
+		}
+
+		if len(failedSubtrees) > 0 {
+			canonSubtree := physicalDestPath(filepath.Dir(del.DestPath))
+			if del.ManagedRoot != "" {
+				canonSubtree = lexicalCanonicalPath(del.DestRoot, del.ManagedRoot)
+			}
+			if overlapsAnyPath(canonSubtree, failedSubtrees) {
+				ps.Skipped++
+				summary.Skipped = append(summary.Skipped, SkippedEntry{
+					Profile:  del.Profile,
+					DestPath: del.DestPath,
+					Reason:   SkipCopyFailed,
+					Detail:   "skipped deletion due to failed backup operation in subtree",
+				})
+				continue
+			}
 		}
 
 		removed, delErr := removeExtraneous(del)

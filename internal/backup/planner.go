@@ -39,6 +39,9 @@ const (
 	SkipSpecialFile SkipReason = "special_file"
 	// SkipSymlinkCycle indicates symlink traversal detected an active directory cycle.
 	SkipSymlinkCycle SkipReason = "symlink_cycle"
+	// SkipCopyFailed indicates extraneous deletion was skipped because a backup
+	// error occurred in an overlapping subtree.
+	SkipCopyFailed SkipReason = "copy_failed"
 )
 
 // UsageError represents an invalid profile selection, self-containment hazard,
@@ -105,11 +108,12 @@ type PlanOptions struct {
 
 // DeleteOperation represents one extraneous destination entry scheduled for removal.
 type DeleteOperation struct {
-	Profile    string
-	DestRoot   string
-	DestPath   string
-	Kind       EntryKind
-	FromConfig bool
+	Profile     string
+	DestRoot    string
+	ManagedRoot string
+	DestPath    string
+	Kind        EntryKind
+	FromConfig  bool
 }
 
 // Plan holds the deterministic set of operations, skips, deletions, and runtime issues
@@ -176,6 +180,7 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 	seenDests := make(map[string]Operation)
 	expectedLexical := make(map[string]EntryKind)
 	var managedRoots []managedDirRoot
+	var failedSubtrees []string
 
 	for _, name := range targetProfiles {
 		if err := ctx.Err(); err != nil {
@@ -192,6 +197,7 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 				return nil, err
 			}
 
+			issuesBefore := len(plan.Issues)
 			wctx := &walkContext{
 				plan:            plan,
 				homeDir:         cfg.HomeDir,
@@ -206,10 +212,18 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 			if err := walkEntry(ctx, wctx, src.SourcePath, src.DestPath, "", detector); err != nil {
 				return nil, err
 			}
+			if len(plan.Issues) > issuesBefore {
+				failedSubtrees = append(failedSubtrees, lexicalCanonicalPath(prof.Destination, src.DestPath))
+				for _, issue := range plan.Issues[issuesBefore:] {
+					if issue.DestPath != "" {
+						failedSubtrees = append(failedSubtrees, lexicalCanonicalPath(prof.Destination, issue.DestPath))
+					}
+				}
+			}
 		}
 	}
 
-	if err := planExtraneousDeletions(ctx, cfg, plan, managedRoots, expectedLexical); err != nil {
+	if err := planExtraneousDeletions(ctx, cfg, plan, managedRoots, expectedLexical, failedSubtrees); err != nil {
 		return nil, err
 	}
 
@@ -587,8 +601,17 @@ func sourceKey(absPath string) string {
 	return strings.ToLower(filepath.Join(parent, filepath.Base(cleaned)))
 }
 
+func physicalDestPath(absPath string) string {
+	cleaned := filepath.Clean(absPath)
+	if cleaned == string(filepath.Separator) {
+		return cleaned
+	}
+	parent := canonicalizeFallback(filepath.Dir(cleaned))
+	return filepath.Join(parent, filepath.Base(cleaned))
+}
+
 func physicalDestKey(absPath string) string {
-	return sourceKey(absPath)
+	return strings.ToLower(physicalDestPath(absPath))
 }
 
 func lexicalCanonicalPath(profDest, absPath string) string {
@@ -634,12 +657,28 @@ func isStrictSubpath(parentAbs, childAbs string) bool {
 	return isCleanSubpath(parentAbs, childAbs) && !isCleanSubpath(childAbs, parentAbs)
 }
 
+func overlapsAnyPath(target string, candidates []string) bool {
+	if target == "" {
+		return false
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if isCleanSubpath(target, cand) || isCleanSubpath(cand, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func planExtraneousDeletions(
 	ctx context.Context,
 	cfg *config.ResolvedConfig,
 	plan *Plan,
 	roots []managedDirRoot,
 	expectedLexical map[string]EntryKind,
+	failedSubtrees []string,
 ) error {
 	if len(roots) == 0 {
 		return nil
@@ -653,6 +692,9 @@ func planExtraneousDeletions(
 			return err
 		}
 		canonRoot := lexicalCanonicalPath(root.profDest, root.destPath)
+		if overlapsAnyPath(canonRoot, failedSubtrees) {
+			continue
+		}
 		protected := protectedDescendantsForRoot(canonRoot, allDests)
 		if err := scanExtraneousDir(ctx, plan, root, canonRoot, expectedLexical, protected); err != nil {
 			return err
@@ -887,16 +929,17 @@ func walkExtraneous(
 			if err != nil {
 				return false, err
 			}
-			if childProtected {
+			if childProtected || isAncestorOfProtectedPrefix(canonChild, protectedPrefixes) {
 				dirProtected = true
 				continue
 			}
 			plan.Deletions = append(plan.Deletions, DeleteOperation{
-				Profile:    root.profile,
-				DestRoot:   root.profDest,
-				DestPath:   childPath,
-				Kind:       KindDir,
-				FromConfig: root.fromConfig,
+				Profile:     root.profile,
+				DestRoot:    root.profDest,
+				ManagedRoot: root.destPath,
+				DestPath:    childPath,
+				Kind:        KindDir,
+				FromConfig:  root.fromConfig,
 			})
 			continue
 		}
@@ -906,15 +949,25 @@ func walkExtraneous(
 			kind = KindSymlink
 		}
 		plan.Deletions = append(plan.Deletions, DeleteOperation{
-			Profile:    root.profile,
-			DestRoot:   root.profDest,
-			DestPath:   childPath,
-			Kind:       kind,
-			FromConfig: root.fromConfig,
+			Profile:     root.profile,
+			DestRoot:    root.profDest,
+			ManagedRoot: root.destPath,
+			DestPath:    childPath,
+			Kind:        kind,
+			FromConfig:  root.fromConfig,
 		})
 	}
 
 	return dirProtected, nil
+}
+
+func isAncestorOfProtectedPrefix(canonDir string, protectedPrefixes []string) bool {
+	for _, prefix := range protectedPrefixes {
+		if isStrictSubpath(canonDir, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesProtectedPrefix(canonPath string, protectedPrefixes []string) bool {

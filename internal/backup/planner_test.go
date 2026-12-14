@@ -931,4 +931,130 @@ profiles:
 			t.Fatalf("expected outside file untouched, err=%v", err)
 		}
 	})
+
+	t.Run("suppresses shared managed root pruning when another profile hits PlanIssue", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		lockedDir := filepath.Join(cfgDir, "locked")
+		otherDir := filepath.Join(home, "other")
+		destCfg := filepath.Join(home, "Backups", ".config")
+		destOther := filepath.Join(home, "Backups", "other")
+
+		for _, d := range []string{cfgDir, otherDir, filepath.Join(destCfg, "locked"), destOther} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "keep.conf"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(otherDir, "keep.txt"), []byte("k"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		makeUnreadableDir(t, lockedDir)
+
+		for _, f := range []string{
+			filepath.Join(destCfg, "locked", "old.txt"),
+			filepath.Join(destCfg, "stale.txt"),
+			filepath.Join(destOther, "extra.txt"),
+		} {
+			if err := os.WriteFile(f, []byte("old"), 0o644); err != nil {
+				t.Fatalf("WriteFile(%q): %v", f, err)
+			}
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+  sources:
+    - "~/.config"
+profiles:
+  alpha:
+    delete_extraneous: true
+    exclude:
+      - "**/locked/**"
+    sources:
+      - "~/other"
+  beta:
+    delete_extraneous: false
+`)
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan unexpected error: %v", err)
+		}
+		if len(plan.Issues) != 1 {
+			t.Fatalf("expected 1 PlanIssue from beta walking locked/, got %+v", plan.Issues)
+		}
+		if len(plan.Deletions) != 1 || plan.Deletions[0].DestPath != filepath.Join(destOther, "extra.txt") {
+			t.Fatalf("expected only unrelated ~/other/extra.txt deleted (and ~/.config suppressed), got %+v", plan.Deletions)
+		}
+	})
+
+	t.Run("preserves ancestors of absent protected destinations while pruning unowned children", func(t *testing.T) {
+		home := t.TempDir()
+		cfgDir := filepath.Join(home, ".config")
+		workDir := filepath.Join(home, "work")
+		destSub := filepath.Join(home, "Backups", ".config", "sub")
+		destEmptyNested := filepath.Join(destSub, "empty_nested")
+
+		for _, d := range []string{cfgDir, workDir, destEmptyNested} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatalf("MkdirAll(%q): %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "main.conf"), []byte("m"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "secret.conf"), []byte("s"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		// Notice destSub/secret.conf does NOT exist yet on disk.
+		if err := os.WriteFile(filepath.Join(destSub, "junk.txt"), []byte("j"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    delete_extraneous: true
+    exclude:
+      - "**/sub/**"
+    sources:
+      - "~/.config"
+  work:
+    sources:
+      - path: "~/work/secret.conf"
+        dest: ".config/sub/secret.conf"
+`)
+
+		// Single-profile plan for shell must prune junk.txt & empty_nested, while keeping sub/.
+		planShell, err := NewPlanner().PlanWithOptions(ctx, cfg, PlanOptions{Profiles: []string{"shell"}})
+		if err != nil {
+			t.Fatalf("PlanWithOptions(shell): %v", err)
+		}
+		got := make([]string, 0, len(planShell.Deletions))
+		for _, del := range planShell.Deletions {
+			got = append(got, filepath.Base(del.DestPath))
+		}
+		if want := []string{"empty_nested", "junk.txt"}; !slices.Equal(got, want) {
+			t.Fatalf("single-profile deletions = %v, want %v (sub/ ancestor must remain protected)", got, want)
+		}
+
+		// Multi-profile plan must also keep sub/ unprotected-from-deletion? No, kept protected so work can write secret.conf.
+		planAll, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan(all): %v", err)
+		}
+		gotAll := make([]string, 0, len(planAll.Deletions))
+		for _, del := range planAll.Deletions {
+			gotAll = append(gotAll, filepath.Base(del.DestPath))
+		}
+		if want := []string{"empty_nested", "junk.txt"}; !slices.Equal(gotAll, want) {
+			t.Fatalf("multi-profile deletions = %v, want %v (sub/ ancestor must remain protected)", gotAll, want)
+		}
+	})
 }
