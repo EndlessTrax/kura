@@ -15,6 +15,7 @@ func newBackupCmd(state *appState) *cobra.Command {
 		failFast     bool
 		deleteFlag   bool
 		noDeleteFlag bool
+		noHooks      bool
 	)
 
 	cmd := &cobra.Command{
@@ -56,6 +57,7 @@ func newBackupCmd(state *appState) *cobra.Command {
 				backup.RunOptions{
 					DryRun:   dryRun,
 					FailFast: failFast,
+					NoHooks:  noHooks,
 				},
 			)
 
@@ -82,6 +84,7 @@ func newBackupCmd(state *appState) *cobra.Command {
 	flags.BoolVar(&failFast, "fail-fast", false, "Abort on the first error instead of continuing")
 	flags.BoolVar(&deleteFlag, "delete", false, "Delete extraneous files inside backed-up directories")
 	flags.BoolVar(&noDeleteFlag, "no-delete", false, "Disable extraneous file deletion for this run")
+	flags.BoolVar(&noHooks, "no-hooks", false, "Skip all configured post-backup hooks for this run")
 
 	return cmd
 }

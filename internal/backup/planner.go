@@ -62,12 +62,13 @@ func (e *UsageError) Unwrap() error {
 
 // Operation represents one concrete filesystem action produced by the Planner.
 type Operation struct {
-	Profile     string
-	SourcePath  string
-	DestPath    string
-	Kind        EntryKind
-	Mode        fs.FileMode
-	SymlinkMode config.SymlinkMode
+	Profile           string
+	DependentProfiles []string
+	SourcePath        string
+	DestPath          string
+	Kind              EntryKind
+	Mode              fs.FileMode
+	SymlinkMode       config.SymlinkMode
 }
 
 // SkippedEntry records an item omitted during planning along with its reason.
@@ -82,10 +83,11 @@ type SkippedEntry struct {
 // PlanIssue records a runtime problem encountered while inspecting sources
 // (such as a missing path, TCC/permission failure, or broken follow-mode symlink).
 type PlanIssue struct {
-	Profile    string
-	SourcePath string
-	DestPath   string
-	Err        error
+	Profile           string
+	DependentProfiles []string
+	SourcePath        string
+	DestPath          string
+	Err               error
 }
 
 // DeleteMode controls whether extraneous destination files are pruned.
@@ -108,22 +110,29 @@ type PlanOptions struct {
 
 // DeleteOperation represents one extraneous destination entry scheduled for removal.
 type DeleteOperation struct {
-	Profile     string
-	DestRoot    string
-	ManagedRoot string
-	DestPath    string
-	Kind        EntryKind
-	FromConfig  bool
+	Profile           string
+	DependentProfiles []string
+	DestRoot          string
+	ManagedRoot       string
+	DestPath          string
+	Kind              EntryKind
+	FromConfig        bool
 }
 
-// Plan holds the deterministic set of operations, skips, deletions, and runtime issues
+// Plan holds the deterministic set of operations, skips, deletions, hooks, and runtime issues
 // discovered for a backup run.
 type Plan struct {
-	Profiles   []string
-	Operations []Operation
-	Deletions  []DeleteOperation
-	Skipped    []SkippedEntry
-	Issues     []PlanIssue
+	ConfigPath               string
+	DefaultDestination       string
+	Profiles                 []string
+	ProfileDestinations      map[string]string
+	ProfileHooks             map[string][]config.ResolvedHook
+	GlobalHooks              []config.ResolvedHook
+	SuppressedDeleteProfiles []string
+	Operations               []Operation
+	Deletions                []DeleteOperation
+	Skipped                  []SkippedEntry
+	Issues                   []PlanIssue
 }
 
 // Planner expands resolved configuration profiles into concrete backup Operations,
@@ -136,10 +145,11 @@ func NewPlanner() *Planner {
 }
 
 type managedDirRoot struct {
-	profile    string
-	profDest   string
-	destPath   string
-	fromConfig bool
+	profile           string
+	dependentProfiles []string
+	profDest          string
+	destPath          string
+	fromConfig        bool
 }
 
 type walkContext struct {
@@ -147,7 +157,7 @@ type walkContext struct {
 	homeDir         string
 	profile         *config.ResolvedProfile
 	source          config.ResolvedSource
-	seenDests       map[string]Operation
+	seenDests       map[string]int
 	expectedLexical map[string]EntryKind
 	deleteEnabled   bool
 	managedRoots    *[]managedDirRoot
@@ -175,9 +185,14 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 	}
 
 	plan := &Plan{
-		Profiles: targetProfiles,
+		ConfigPath:          anchorConfigPath(cfg.ConfigPath),
+		DefaultDestination:  cfg.DefaultDestination,
+		Profiles:            targetProfiles,
+		ProfileDestinations: make(map[string]string, len(targetProfiles)),
+		ProfileHooks:        make(map[string][]config.ResolvedHook),
+		GlobalHooks:         slices.Clone(cfg.PostBackupHooks),
 	}
-	seenDests := make(map[string]Operation)
+	seenDests := make(map[string]int)
 	expectedLexical := make(map[string]EntryKind)
 	var managedRoots []managedDirRoot
 	var failedSubtrees []string
@@ -188,6 +203,10 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 		}
 
 		prof := cfg.Profiles[name]
+		plan.ProfileDestinations[name] = prof.Destination
+		if len(prof.PostBackupHooks) > 0 {
+			plan.ProfileHooks[name] = slices.Clone(prof.PostBackupHooks)
+		}
 		for _, src := range prof.Sources {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -471,15 +490,43 @@ func walkDirectory(
 	return nil
 }
 
+func anchorConfigPath(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+	rel := path
+	for strings.HasPrefix(rel, "./") {
+		rel = strings.TrimPrefix(rel, "./")
+	}
+	if rel == "" || rel == "." {
+		return wd
+	}
+	return strings.TrimRight(wd, string(filepath.Separator)) + string(filepath.Separator) + rel
+}
+
+func addDependentProfile(deps *[]string, owner, profile string) {
+	if profile == "" || profile == owner || slices.Contains(*deps, profile) {
+		return
+	}
+	*deps = append(*deps, profile)
+}
+
 func (w *walkContext) addOperation(op Operation) error {
 	pKey := physicalDestKey(op.DestPath)
 	lKey := lexicalDestKey(w.profile.Destination, op.DestPath)
-	if prev, exists := w.seenDests[pKey]; exists {
+	if idx, exists := w.seenDests[pKey]; exists {
+		prev := &w.plan.Operations[idx]
 		if prev.Kind == KindDir && op.Kind == KindDir {
+			addDependentProfile(&prev.DependentProfiles, prev.Profile, op.Profile)
 			w.expectedLexical[lKey] = op.Kind
 			return nil
 		}
 		if prev.Kind == op.Kind && sourceKey(prev.SourcePath) == sourceKey(op.SourcePath) {
+			addDependentProfile(&prev.DependentProfiles, prev.Profile, op.Profile)
 			w.expectedLexical[lKey] = op.Kind
 			return nil
 		}
@@ -491,7 +538,7 @@ func (w *walkContext) addOperation(op Operation) error {
 		}
 	}
 
-	w.seenDests[pKey] = op
+	w.seenDests[pKey] = len(w.plan.Operations)
 	w.expectedLexical[lKey] = op.Kind
 	w.plan.Operations = append(w.plan.Operations, op)
 	return nil
@@ -704,6 +751,10 @@ func planExtraneousDeletions(
 		}
 		canonRoot := lexicalCanonicalPath(root.profDest, root.destPath)
 		if overlapsAnyPath(canonRoot, failedSubtrees) {
+			addDependentProfile(&plan.SuppressedDeleteProfiles, "", root.profile)
+			for _, dep := range root.dependentProfiles {
+				addDependentProfile(&plan.SuppressedDeleteProfiles, "", dep)
+			}
 			continue
 		}
 		protected := protectedDescendantsForRoot(canonRoot, allDests)
@@ -722,6 +773,7 @@ func deduplicateManagedRoots(roots []managedDirRoot) []managedDirRoot {
 		key := lexicalDestKey(root.profDest, root.destPath)
 		if idx, exists := idxByKey[key]; exists {
 			unique[idx].fromConfig = unique[idx].fromConfig || root.fromConfig
+			addDependentProfile(&unique[idx].dependentProfiles, unique[idx].profile, root.profile)
 			continue
 		}
 		idxByKey[key] = len(unique)
@@ -772,9 +824,10 @@ func scanExtraneousDir(
 			return nil
 		}
 		plan.Issues = append(plan.Issues, PlanIssue{
-			Profile:  root.profile,
-			DestPath: root.destPath,
-			Err:      macos.AnnotateTCCError(root.profDest, fmt.Errorf("open backup destination %q: %w", root.profDest, err)),
+			Profile:           root.profile,
+			DependentProfiles: slices.Clone(root.dependentProfiles),
+			DestPath:          root.destPath,
+			Err:               macos.AnnotateTCCError(root.profDest, fmt.Errorf("open backup destination %q: %w", root.profDest, err)),
 		})
 		return nil
 	}
@@ -789,9 +842,10 @@ func scanExtraneousDir(
 			return nil
 		}
 		plan.Issues = append(plan.Issues, PlanIssue{
-			Profile:  root.profile,
-			DestPath: root.destPath,
-			Err:      checkErr,
+			Profile:           root.profile,
+			DependentProfiles: slices.Clone(root.dependentProfiles),
+			DestPath:          root.destPath,
+			Err:               checkErr,
 		})
 		return nil
 	}
@@ -858,17 +912,19 @@ func walkExtraneous(
 			return false, nil
 		}
 		plan.Issues = append(plan.Issues, PlanIssue{
-			Profile:  root.profile,
-			DestPath: dirPath,
-			Err:      macos.AnnotateTCCError(dirPath, fmt.Errorf("stat backup directory %q: %w", dirPath, err)),
+			Profile:           root.profile,
+			DependentProfiles: slices.Clone(root.dependentProfiles),
+			DestPath:          dirPath,
+			Err:               macos.AnnotateTCCError(dirPath, fmt.Errorf("stat backup directory %q: %w", dirPath, err)),
 		})
 		return true, nil
 	}
 	if dirInfo.Mode()&os.ModeSymlink != 0 {
 		plan.Issues = append(plan.Issues, PlanIssue{
-			Profile:  root.profile,
-			DestPath: dirPath,
-			Err:      fmt.Errorf("refusing to prune extraneous files through symlinked backup path %q", dirPath),
+			Profile:           root.profile,
+			DependentProfiles: slices.Clone(root.dependentProfiles),
+			DestPath:          dirPath,
+			Err:               fmt.Errorf("refusing to prune extraneous files through symlinked backup path %q", dirPath),
 		})
 		return true, nil
 	}
@@ -879,9 +935,10 @@ func walkExtraneous(
 	f, err := destRoot.Open(relDir)
 	if err != nil {
 		plan.Issues = append(plan.Issues, PlanIssue{
-			Profile:  root.profile,
-			DestPath: dirPath,
-			Err:      macos.AnnotateTCCError(dirPath, fmt.Errorf("read backup directory %q: %w", dirPath, err)),
+			Profile:           root.profile,
+			DependentProfiles: slices.Clone(root.dependentProfiles),
+			DestPath:          dirPath,
+			Err:               macos.AnnotateTCCError(dirPath, fmt.Errorf("read backup directory %q: %w", dirPath, err)),
 		})
 		return true, nil
 	}
@@ -889,9 +946,10 @@ func walkExtraneous(
 	_ = f.Close()
 	if readErr != nil {
 		plan.Issues = append(plan.Issues, PlanIssue{
-			Profile:  root.profile,
-			DestPath: dirPath,
-			Err:      macos.AnnotateTCCError(dirPath, fmt.Errorf("read backup directory %q: %w", dirPath, readErr)),
+			Profile:           root.profile,
+			DependentProfiles: slices.Clone(root.dependentProfiles),
+			DestPath:          dirPath,
+			Err:               macos.AnnotateTCCError(dirPath, fmt.Errorf("read backup directory %q: %w", dirPath, readErr)),
 		})
 		return true, nil
 	}
@@ -945,12 +1003,13 @@ func walkExtraneous(
 				continue
 			}
 			plan.Deletions = append(plan.Deletions, DeleteOperation{
-				Profile:     root.profile,
-				DestRoot:    root.profDest,
-				ManagedRoot: root.destPath,
-				DestPath:    childPath,
-				Kind:        KindDir,
-				FromConfig:  root.fromConfig,
+				Profile:           root.profile,
+				DependentProfiles: slices.Clone(root.dependentProfiles),
+				DestRoot:          root.profDest,
+				ManagedRoot:       root.destPath,
+				DestPath:          childPath,
+				Kind:              KindDir,
+				FromConfig:        root.fromConfig,
 			})
 			continue
 		}
@@ -960,12 +1019,13 @@ func walkExtraneous(
 			kind = KindSymlink
 		}
 		plan.Deletions = append(plan.Deletions, DeleteOperation{
-			Profile:     root.profile,
-			DestRoot:    root.profDest,
-			ManagedRoot: root.destPath,
-			DestPath:    childPath,
-			Kind:        kind,
-			FromConfig:  root.fromConfig,
+			Profile:           root.profile,
+			DependentProfiles: slices.Clone(root.dependentProfiles),
+			DestRoot:          root.profDest,
+			ManagedRoot:       root.destPath,
+			DestPath:          childPath,
+			Kind:              kind,
+			FromConfig:        root.fromConfig,
 		})
 	}
 

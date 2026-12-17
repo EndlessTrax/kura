@@ -989,6 +989,9 @@ profiles:
 		if len(plan.Deletions) != 1 || plan.Deletions[0].DestPath != filepath.Join(destOther, "extra.txt") {
 			t.Fatalf("expected only unrelated ~/other/extra.txt deleted (and ~/.config suppressed), got %+v", plan.Deletions)
 		}
+		if !slices.Contains(plan.SuppressedDeleteProfiles, "alpha") {
+			t.Fatalf("expected SuppressedDeleteProfiles to include alpha, got %+v", plan.SuppressedDeleteProfiles)
+		}
 	})
 
 	t.Run("preserves ancestors of absent protected destinations while pruning unowned children", func(t *testing.T) {
@@ -1162,4 +1165,174 @@ profiles:
 			t.Fatalf("expected 0 deletions for alpha when beta failed through shared symlink, got %+v", plan.Deletions)
 		}
 	})
+}
+
+func TestPlannerPopulatesHookMetadata(t *testing.T) {
+	home := t.TempDir()
+	zshrc := filepath.Join(home, ".zshrc")
+	gitconfig := filepath.Join(home, ".gitconfig")
+	for _, p := range []string{zshrc, gitconfig} {
+		if err := os.WriteFile(p, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", p, err)
+		}
+	}
+
+	cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups/default"
+hooks:
+  post_backup:
+    - "echo global"
+profiles:
+  alpha:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - "echo alpha"
+  beta:
+    destination: "~/Backups/beta"
+    sources: ["~/.gitconfig"]
+    hooks:
+      post_backup:
+        - command: "echo beta"
+          on_error: warn
+`)
+
+	planAll, err := NewPlanner().Plan(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("Plan(all): %v", err)
+	}
+	wantConfigPath, err := filepath.Abs("test-config.yaml")
+	if err != nil {
+		t.Fatalf("filepath.Abs: %v", err)
+	}
+	if planAll.ConfigPath != wantConfigPath {
+		t.Fatalf("ConfigPath = %q, want %q", planAll.ConfigPath, wantConfigPath)
+	}
+	if planAll.DefaultDestination != filepath.Join(home, "Backups", "default") {
+		t.Fatalf("DefaultDestination = %q", planAll.DefaultDestination)
+	}
+	if len(planAll.GlobalHooks) != 1 || planAll.GlobalHooks[0].Command != "echo global" {
+		t.Fatalf("unexpected GlobalHooks: %+v", planAll.GlobalHooks)
+	}
+	if len(planAll.ProfileHooks["alpha"]) != 1 || len(planAll.ProfileHooks["beta"]) != 1 {
+		t.Fatalf("unexpected ProfileHooks: %+v", planAll.ProfileHooks)
+	}
+	if planAll.ProfileDestinations["beta"] != filepath.Join(home, "Backups", "beta") {
+		t.Fatalf("ProfileDestinations[beta] = %q", planAll.ProfileDestinations["beta"])
+	}
+
+	planBeta, err := NewPlanner().PlanWithOptions(context.Background(), cfg, PlanOptions{Profiles: []string{"beta"}})
+	if err != nil {
+		t.Fatalf("PlanWithOptions(beta): %v", err)
+	}
+	if _, hasAlpha := planBeta.ProfileHooks["alpha"]; hasAlpha {
+		t.Fatalf("expected untargeted profile alpha hooks to be omitted: %+v", planBeta.ProfileHooks)
+	}
+	if len(planBeta.ProfileHooks["beta"]) != 1 || len(planBeta.GlobalHooks) != 1 {
+		t.Fatalf("expected beta profile hook and global hook, got profile=%+v global=%+v", planBeta.ProfileHooks, planBeta.GlobalHooks)
+	}
+}
+
+func TestPlannerTracksDependentProfilesOnDeduplicatedEntries(t *testing.T) {
+	home := t.TempDir()
+	sharedDir := filepath.Join(home, ".config", "shared")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "app.conf"), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	staleFile := filepath.Join(home, "Backups", ".config", "shared", "stale.conf")
+	if err := os.MkdirAll(filepath.Dir(staleFile), 0o755); err != nil {
+		t.Fatalf("MkdirAll dest: %v", err)
+	}
+	if err := os.WriteFile(staleFile, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("WriteFile stale: %v", err)
+	}
+
+	cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+  delete_extraneous: true
+  sources:
+    - "~/.config/shared"
+profiles:
+  alpha: {}
+  beta: {}
+`)
+
+	plan, err := NewPlanner().Plan(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if len(plan.Operations) != 2 {
+		t.Fatalf("expected 2 deduplicated operations (dir + file), got %+v", plan.Operations)
+	}
+	for _, op := range plan.Operations {
+		if op.Profile != "alpha" || !slices.Equal(op.DependentProfiles, []string{"beta"}) {
+			t.Fatalf("expected op owned by alpha with DependentProfiles=[beta], got %+v", op)
+		}
+	}
+	if len(plan.Deletions) != 1 {
+		t.Fatalf("expected 1 deduplicated deletion, got %+v", plan.Deletions)
+	}
+	if plan.Deletions[0].Profile != "alpha" || !slices.Equal(plan.Deletions[0].DependentProfiles, []string{"beta"}) {
+		t.Fatalf("expected deletion owned by alpha with DependentProfiles=[beta], got %+v", plan.Deletions[0])
+	}
+}
+
+func TestPlannerPreservesSymlinkComponentsInConfigPath(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	realSub := filepath.Join(tmp, "real", "sub")
+	for _, d := range []string{home, realSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("zsh"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	realCfg := filepath.Join(tmp, "real", "config.yaml")
+	decoyCfg := filepath.Join(tmp, "config.yaml")
+	cfgYAML := "version: 1\ndefaults:\n  destination: \"~/Backups\"\nprofiles:\n  shell:\n    sources: [\"~/.zshrc\"]\n"
+	if err := os.WriteFile(realCfg, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("WriteFile realCfg: %v", err)
+	}
+	if err := os.WriteFile(decoyCfg, []byte("invalid: true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile decoyCfg: %v", err)
+	}
+	linkPath := filepath.Join(tmp, "link")
+	if err := os.Symlink(realSub, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	t.Chdir(tmp)
+	relThroughSymlink := "link" + string(filepath.Separator) + ".." + string(filepath.Separator) + "config.yaml"
+	cfg, err := config.Load(relThroughSymlink)
+	if err != nil {
+		t.Fatalf("config.Load(%q): %v", relThroughSymlink, err)
+	}
+
+	plan, err := NewPlanner().Plan(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if !strings.Contains(plan.ConfigPath, relThroughSymlink) {
+		t.Fatalf("expected symlink traversal components preserved in plan.ConfigPath, got %q", plan.ConfigPath)
+	}
+	gotEval, err := filepath.EvalSymlinks(plan.ConfigPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", plan.ConfigPath, err)
+	}
+	wantEval, err := filepath.EvalSymlinks(realCfg)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", realCfg, err)
+	}
+	if gotEval != wantEval {
+		t.Fatalf("resolved ConfigPath = %q, want %q (not decoy %q)", gotEval, wantEval, decoyCfg)
+	}
 }

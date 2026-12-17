@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func loadFromYAML(t *testing.T, home, content string) (*ResolvedConfig, error) {
@@ -762,6 +763,209 @@ profiles:
 		}
 		if cfg.Profiles["a"].DeleteExtraneous || cfg.Profiles["a"].Sources[0].DeleteExtraneous {
 			t.Fatalf("expected null delete_extraneous to fall back to false: %+v", cfg.Profiles["a"])
+		}
+	})
+}
+
+func TestHooksParsingAndValidation(t *testing.T) {
+	fakeHome := t.TempDir()
+
+	t.Run("parses global and profile hooks with defaults and workdir fallbacks", func(t *testing.T) {
+		t.Setenv("HOOK_DIR", "custom-hooks")
+
+		yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups/main"
+hooks:
+  post_backup:
+    - "git status"
+    - command: "git commit -m done"
+      workdir: "~/$HOOK_DIR"
+      timeout: "2m30s"
+      on_error: warn
+profiles:
+  shell:
+    destination: "~/Backups/shell"
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - "echo profile"
+        - command: "make sync"
+          workdir: "~/work/sync"
+          timeout: "15s"
+          on_error: fail
+`
+		cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+		if err != nil {
+			t.Fatalf("LoadFromReader unexpected error: %v", err)
+		}
+
+		if cfg.DefaultDestination != filepath.Join(fakeHome, "Backups", "main") {
+			t.Fatalf("DefaultDestination = %q", cfg.DefaultDestination)
+		}
+		if len(cfg.PostBackupHooks) != 2 {
+			t.Fatalf("len(PostBackupHooks) = %d, want 2", len(cfg.PostBackupHooks))
+		}
+		g0 := cfg.PostBackupHooks[0]
+		if g0.Command != "git status" || g0.Workdir != filepath.Join(fakeHome, "Backups", "main") || g0.Timeout != DefaultHookTimeout || g0.OnError != HookOnErrorFail {
+			t.Fatalf("unexpected global hook[0]: %+v", g0)
+		}
+		g1 := cfg.PostBackupHooks[1]
+		if g1.Command != "git commit -m done" || g1.Workdir != filepath.Join(fakeHome, "custom-hooks") || g1.Timeout != 150*time.Second || g1.OnError != HookOnErrorWarn {
+			t.Fatalf("unexpected global hook[1]: %+v", g1)
+		}
+
+		shell := cfg.Profiles["shell"]
+		if len(shell.PostBackupHooks) != 2 {
+			t.Fatalf("len(shell.PostBackupHooks) = %d, want 2", len(shell.PostBackupHooks))
+		}
+		p0 := shell.PostBackupHooks[0]
+		if p0.Command != "echo profile" || p0.Workdir != filepath.Join(fakeHome, "Backups", "shell") || p0.Timeout != DefaultHookTimeout || p0.OnError != HookOnErrorFail {
+			t.Fatalf("unexpected profile hook[0]: %+v", p0)
+		}
+		p1 := shell.PostBackupHooks[1]
+		if p1.Command != "make sync" || p1.Workdir != filepath.Join(fakeHome, "work", "sync") || p1.Timeout != 15*time.Second || p1.OnError != HookOnErrorFail {
+			t.Fatalf("unexpected profile hook[1]: %+v", p1)
+		}
+	})
+
+	t.Run("global hook falls back to HomeDir when defaults.destination is empty", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+hooks:
+  post_backup:
+    - "echo home"
+profiles:
+  shell:
+    destination: "~/Backups/shell"
+    sources: ["~/.zshrc"]
+`
+		cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+		if err != nil {
+			t.Fatalf("LoadFromReader unexpected error: %v", err)
+		}
+		if cfg.DefaultDestination != "" {
+			t.Fatalf("DefaultDestination = %q, want empty", cfg.DefaultDestination)
+		}
+		if len(cfg.PostBackupHooks) != 1 || cfg.PostBackupHooks[0].Workdir != fakeHome {
+			t.Fatalf("expected global hook workdir=%q, got %+v", fakeHome, cfg.PostBackupHooks)
+		}
+	})
+
+	t.Run("null optional hook fields fall back to defaults", func(t *testing.T) {
+		yamlCfg := `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - command: "echo ok"
+          workdir: null
+          timeout: null
+          on_error: null
+`
+		cfg, err := loadFromYAML(t, fakeHome, yamlCfg)
+		if err != nil {
+			t.Fatalf("LoadFromReader unexpected error: %v", err)
+		}
+		h := cfg.Profiles["shell"].PostBackupHooks[0]
+		if h.Workdir != filepath.Join(fakeHome, "Backups") || h.Timeout != DefaultHookTimeout || h.OnError != HookOnErrorFail {
+			t.Fatalf("unexpected fallback hook: %+v", h)
+		}
+	})
+
+	t.Run("rejects defaults.hooks and invalid hook definitions with line/column", func(t *testing.T) {
+		cases := []struct {
+			name string
+			yaml string
+			want string
+		}{
+			{
+				name: "defaults.hooks rejected by KnownFields",
+				yaml: "version: 1\ndefaults:\n  destination: \"~/B\"\n  hooks:\n    post_backup:\n      - \"echo no\"\nprofiles:\n  a:\n    sources: [\"~/.zshrc\"]\n",
+				want: "field hooks not found in type config.DefaultsConfig",
+			},
+			{
+				name: "unknown key under hooks",
+				yaml: "version: 1\nhooks:\n  pre_backup:\n    - \"echo no\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "field pre_backup not found in type config.HooksConfig",
+			},
+			{
+				name: "non-sequence post_backup",
+				yaml: "version: 1\nhooks:\n  post_backup: \"echo no\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 3, column 16: post_backup hooks must be a sequence",
+			},
+			{
+				name: "null item in post_backup sequence",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - ~\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 4, column 7: hook entry must be a command string, got !!null",
+			},
+			{
+				name: "empty scalar hook command",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - \"   \"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 4, column 7: hook command cannot be empty",
+			},
+			{
+				name: "mapping missing command",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - timeout: \"5s\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 4, column 7: hook entry missing required field \"command\"",
+			},
+			{
+				name: "unknown key in hook mapping",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo hi\"\n      bogus: true\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 7: unknown field \"bogus\" in hook entry",
+			},
+			{
+				name: "duplicate key in hook mapping",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      command: \"echo b\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 7: duplicate field \"command\" in hook entry",
+			},
+			{
+				name: "invalid timeout duration",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      timeout: \"not-a-duration\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 16: hook entry \"timeout\" invalid duration",
+			},
+			{
+				name: "non-positive timeout duration",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      timeout: \"0s\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 16: hook entry \"timeout\" must be positive",
+			},
+			{
+				name: "negative timeout duration",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      timeout: \"-5s\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 16: hook entry \"timeout\" must be positive",
+			},
+			{
+				name: "non-string timeout",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      timeout: 10\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 16: hook entry \"timeout\" must be a duration string",
+			},
+			{
+				name: "invalid on_error value",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      on_error: ignore\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 17: hook entry \"on_error\" must be \"fail\" or \"warn\", got \"ignore\"",
+			},
+			{
+				name: "whitespace workdir",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      workdir: \"   \"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "line 5, column 16: hook entry \"workdir\" cannot be empty",
+			},
+			{
+				name: "unsupported tilde user in workdir",
+				yaml: "version: 1\nhooks:\n  post_backup:\n    - command: \"echo a\"\n      workdir: \"~otheruser/dir\"\nprofiles:\n  a:\n    destination: \"~/B\"\n    sources: [\"~/.zshrc\"]\n",
+				want: "hooks.post_backup[0].workdir: unsupported tilde expansion",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := loadFromYAML(t, fakeHome, tc.yaml)
+				assertConfigError(t, err, tc.want)
+			})
 		}
 	})
 }
