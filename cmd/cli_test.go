@@ -795,4 +795,74 @@ profiles:
 			t.Fatalf("expected error diagnostic on stderr under --quiet, got %q", stderr.String())
 		}
 	})
+
+	t.Run("preserves symlink components in KURA_CONFIG_PATH over decoy config", func(t *testing.T) {
+		subTmp := t.TempDir()
+		realSub := filepath.Join(subTmp, "real", "sub")
+		if err := os.MkdirAll(realSub, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		realCfg := filepath.Join(subTmp, "real", "kura.yaml")
+		decoyCfg := filepath.Join(subTmp, "kura.yaml")
+		cfgBody := `
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - 'printf "%s" "$KURA_CONFIG_PATH"'
+`
+		if err := os.WriteFile(realCfg, []byte(cfgBody), 0o600); err != nil {
+			t.Fatalf("WriteFile realCfg: %v", err)
+		}
+		if err := os.WriteFile(decoyCfg, []byte("invalid: true\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile decoyCfg: %v", err)
+		}
+		if err := os.Symlink(realSub, filepath.Join(subTmp, "link")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		starter := loadStarter(t)
+		t.Chdir(subTmp)
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+		var stdoutBuf, stderrBuf bytes.Buffer
+		code := Execute(context.Background(), []string{"-c", "link/../kura.yaml", "--json", "backup"}, AppOptions{
+			Version:       "0.1.0-test",
+			Commit:        "deadbeef",
+			Date:          "2026-12-04",
+			StarterConfig: starter,
+			Stdout:        &stdoutBuf,
+			Stderr:        &stderrBuf,
+		})
+		if code != ExitSuccess || stderrBuf.Len() != 0 {
+			t.Fatalf("symlink config backup code=%d stderr=%q stdout=%q", code, stderrBuf.String(), stdoutBuf.String())
+		}
+
+		parsed := decodeSingleJSON(t, stdoutBuf.String())
+		hooks, ok := parsed["hooks"].([]any)
+		if !ok || len(hooks) != 1 {
+			t.Fatalf("expected 1 hook, got %v", parsed)
+		}
+		h0, ok := hooks[0].(map[string]any)
+		if !ok {
+			t.Fatalf("hook[0] unexpected type: %T", hooks[0])
+		}
+		gotCfg, _ := h0["stdout"].(string)
+		gotEval, err := filepath.EvalSymlinks(gotCfg)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q): %v", gotCfg, err)
+		}
+		wantEval, err := filepath.EvalSymlinks(realCfg)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q): %v", realCfg, err)
+		}
+		if gotEval != wantEval {
+			t.Fatalf("KURA_CONFIG_PATH resolved to %q, want %q", gotEval, wantEval)
+		}
+	})
 }

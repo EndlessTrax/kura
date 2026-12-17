@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -1406,6 +1407,117 @@ profiles:
 			if !h.Skipped || h.SkipReason != "backup run aborted" {
 				t.Fatalf("expected skipped aborted hook, got %+v", h)
 			}
+		}
+	})
+
+	t.Run("skips profile hooks when pruning was suppressed during planning or execution", func(t *testing.T) {
+		planSuppressed := makePlan(t)
+		planSuppressed.SuppressedDeleteProfiles = []string{"alpha"}
+		hookExec := &mockHookExecutor{}
+
+		summary, err := NewRunner().Run(ctx, planSuppressed, &mockCopier{}, RunOptions{HookExecutor: hookExec})
+		if err != nil {
+			t.Fatalf("Run unexpected error: %v", err)
+		}
+		// alpha-1 and alpha-2 skipped, beta-1, global-1, global-2 executed.
+		if len(hookExec.requests) != 3 {
+			t.Fatalf("expected 3 hooks executed (beta-1, global-1, global-2), got %d", len(hookExec.requests))
+		}
+		if !summary.Hooks[0].Skipped || summary.Hooks[0].SkipReason != "profile pruning skipped due to backup errors" {
+			t.Fatalf("expected alpha-1 skipped for suppressed pruning, got %+v", summary.Hooks[0])
+		}
+		if !summary.Hooks[1].Skipped || summary.Hooks[1].SkipReason != "profile pruning skipped due to backup errors" {
+			t.Fatalf("expected alpha-2 skipped for suppressed pruning, got %+v", summary.Hooks[1])
+		}
+
+		// Execution-time SkipCopyFailed: beta's failed copy overlaps alpha's deletion root.
+		root := t.TempDir()
+		sharedDir := filepath.Join(root, "bak", ".config")
+		stale := filepath.Join(sharedDir, "stale.txt")
+		if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(stale, []byte("stale"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		planSkipDel := &Plan{
+			DefaultDestination: filepath.Join(root, "bak"),
+			Profiles:           []string{"alpha", "beta"},
+			ProfileDestinations: map[string]string{
+				"alpha": filepath.Join(root, "bak"),
+				"beta":  filepath.Join(root, "bak"),
+			},
+			ProfileHooks: map[string][]config.ResolvedHook{
+				"alpha": {{Command: "echo alpha", Workdir: filepath.Join(root, "bak"), Timeout: 5 * time.Second}},
+				"beta":  {{Command: "echo beta", Workdir: filepath.Join(root, "bak"), Timeout: 5 * time.Second}},
+			},
+			Operations: []Operation{
+				{Profile: "beta", SourcePath: "/src/fail", DestPath: filepath.Join(sharedDir, "new.conf"), Kind: KindFile},
+			},
+			Deletions: []DeleteOperation{
+				{Profile: "alpha", DestRoot: filepath.Join(root, "bak"), ManagedRoot: sharedDir, DestPath: stale, Kind: KindFile},
+			},
+		}
+		hookExecExec := &mockHookExecutor{}
+		summaryExec, runErr := NewRunner().Run(ctx, planSkipDel, &mockCopier{
+			onFile: func(_ context.Context, _, _ string) (fsutil.CopyMethod, error) {
+				return "", errors.New("beta copy failed")
+			},
+		}, RunOptions{HookExecutor: hookExecExec})
+		var rtErr *RuntimeError
+		if !errors.As(runErr, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", runErr, runErr)
+		}
+		if len(hookExecExec.requests) != 0 {
+			t.Fatalf("expected 0 hooks executed when alpha deletion skipped and beta copy failed, got %d", len(hookExecExec.requests))
+		}
+		if len(summaryExec.Hooks) != 2 || summaryExec.Hooks[0].SkipReason != "profile pruning skipped due to backup errors" {
+			t.Fatalf("unexpected hook results: %+v", summaryExec.Hooks)
+		}
+		if summaryExec.Profiles[0].Errors != 0 {
+			t.Fatalf("expected alpha profile Errors=0 (no inflated error count), got %+v", summaryExec.Profiles[0])
+		}
+	})
+
+	t.Run("records parent cancellation before hook start and during on_error warn hook", func(t *testing.T) {
+		// 1. Pre-start cancellation after operations finish (e.g., canceled between alpha-1 and alpha-2).
+		planPre := makePlan(t)
+		cancelCtxPre, cancelPre := context.WithCancel(context.Background())
+		hookExecPre := &mockHookExecutor{
+			onHook: func(_ context.Context, req HookRequest) HookResult {
+				if req.Hook.Command == "alpha-1" {
+					cancelPre()
+				}
+				return HookResult{}
+			},
+		}
+		summaryPre, errPre := NewRunner().Run(cancelCtxPre, planPre, &mockCopier{}, RunOptions{HookExecutor: hookExecPre})
+		if !errors.Is(errPre, context.Canceled) || !summaryPre.Aborted {
+			t.Fatalf("expected aborted context.Canceled, got err=%v aborted=%v", errPre, summaryPre.Aborted)
+		}
+		if len(summaryPre.Errors) != 1 || summaryPre.Errors[0].Profile != "alpha" {
+			t.Fatalf("expected 1 cancellation error for alpha in summary.Errors, got %+v", summaryPre.Errors)
+		}
+		if !summaryPre.Hooks[1].Skipped || summaryPre.Hooks[1].SkipReason != "backup run aborted" {
+			t.Fatalf("expected alpha-2 skipped on pre-start cancellation, got %+v", summaryPre.Hooks[1])
+		}
+
+		// 2. Cancellation during an on_error: warn hook still records cancellation in summary.Errors.
+		planWarn := makePlan(t)
+		planWarn.ProfileHooks["alpha"][0].OnError = config.HookOnErrorWarn
+		cancelCtxWarn, cancelWarn := context.WithCancel(context.Background())
+		hookExecWarn := &mockHookExecutor{
+			onHook: func(_ context.Context, _ HookRequest) HookResult {
+				cancelWarn()
+				return HookResult{ExitCode: -1, Err: fmt.Errorf("hook canceled: %w", context.Canceled)}
+			},
+		}
+		summaryWarn, errWarn := NewRunner().Run(cancelCtxWarn, planWarn, &mockCopier{}, RunOptions{HookExecutor: hookExecWarn})
+		if !errors.Is(errWarn, context.Canceled) || !summaryWarn.Aborted {
+			t.Fatalf("expected aborted context.Canceled, got err=%v aborted=%v", errWarn, summaryWarn.Aborted)
+		}
+		if len(summaryWarn.Errors) != 1 || summaryWarn.Errors[0].Profile != "alpha" {
+			t.Fatalf("expected cancellation recorded in summary.Errors even for warn hook, got %+v", summaryWarn.Errors)
 		}
 	})
 }

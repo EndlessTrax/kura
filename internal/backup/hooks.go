@@ -156,6 +156,11 @@ func (e *ShellHookExecutor) RunHook(ctx context.Context, req HookRequest) HookRe
 			res.Err = fmt.Errorf("hook canceled: %w", ctx.Err())
 			return res
 		}
+		if errors.Is(hookCtx.Err(), context.DeadlineExceeded) {
+			res.ExitCode = -1
+			res.Err = fmt.Errorf("hook timed out after %s", timeout)
+			return res
+		}
 		res.ExitCode = -1
 		res.Err = fmt.Errorf("start hook: %w", startErr)
 		return res

@@ -2,7 +2,9 @@
 package output
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -473,7 +475,7 @@ func (r *Reporter) printHookResultsHuman(hooks []backup.HookResult) error {
 				}
 			}
 
-		case h.OnError == config.HookOnErrorWarn:
+		case isHookWarnOnly(h):
 			warnTag := colorize("warning", ansiYellow, r.errColor)
 			if _, err := fmt.Fprintf(r.errOut, "%s (%s): post-backup hook %q: %v\n", warnTag, scope, h.Command, h.Err); err != nil {
 				return err
@@ -509,6 +511,13 @@ func hookScopeLabel(h backup.HookResult) string {
 	return "global"
 }
 
+func isHookWarnOnly(h backup.HookResult) bool {
+	if h.OnError != config.HookOnErrorWarn {
+		return false
+	}
+	return !errors.Is(h.Err, context.Canceled) && !errors.Is(h.Err, context.DeadlineExceeded)
+}
+
 func hookStatus(h backup.HookResult) string {
 	switch {
 	case h.DryRun:
@@ -517,7 +526,7 @@ func hookStatus(h backup.HookResult) string {
 		return "skipped"
 	case h.Err == nil:
 		return "ok"
-	case h.OnError == config.HookOnErrorWarn:
+	case isHookWarnOnly(h):
 		return "warn"
 	default:
 		return "failed"

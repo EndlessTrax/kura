@@ -122,16 +122,17 @@ type DeleteOperation struct {
 // Plan holds the deterministic set of operations, skips, deletions, hooks, and runtime issues
 // discovered for a backup run.
 type Plan struct {
-	ConfigPath          string
-	DefaultDestination  string
-	Profiles            []string
-	ProfileDestinations map[string]string
-	ProfileHooks        map[string][]config.ResolvedHook
-	GlobalHooks         []config.ResolvedHook
-	Operations          []Operation
-	Deletions           []DeleteOperation
-	Skipped             []SkippedEntry
-	Issues              []PlanIssue
+	ConfigPath               string
+	DefaultDestination       string
+	Profiles                 []string
+	ProfileDestinations      map[string]string
+	ProfileHooks             map[string][]config.ResolvedHook
+	GlobalHooks              []config.ResolvedHook
+	SuppressedDeleteProfiles []string
+	Operations               []Operation
+	Deletions                []DeleteOperation
+	Skipped                  []SkippedEntry
+	Issues                   []PlanIssue
 }
 
 // Planner expands resolved configuration profiles into concrete backup Operations,
@@ -183,15 +184,8 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 		return nil, err
 	}
 
-	configPath := cfg.ConfigPath
-	if configPath != "" && !filepath.IsAbs(configPath) {
-		if absPath, absErr := filepath.Abs(configPath); absErr == nil {
-			configPath = absPath
-		}
-	}
-
 	plan := &Plan{
-		ConfigPath:          configPath,
+		ConfigPath:          anchorConfigPath(cfg.ConfigPath),
 		DefaultDestination:  cfg.DefaultDestination,
 		Profiles:            targetProfiles,
 		ProfileDestinations: make(map[string]string, len(targetProfiles)),
@@ -496,6 +490,24 @@ func walkDirectory(
 	return nil
 }
 
+func anchorConfigPath(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+	rel := path
+	for strings.HasPrefix(rel, "./") {
+		rel = strings.TrimPrefix(rel, "./")
+	}
+	if rel == "" || rel == "." {
+		return wd
+	}
+	return strings.TrimRight(wd, string(filepath.Separator)) + string(filepath.Separator) + rel
+}
+
 func addDependentProfile(deps *[]string, owner, profile string) {
 	if profile == "" || profile == owner || slices.Contains(*deps, profile) {
 		return
@@ -739,6 +751,10 @@ func planExtraneousDeletions(
 		}
 		canonRoot := lexicalCanonicalPath(root.profDest, root.destPath)
 		if overlapsAnyPath(canonRoot, failedSubtrees) {
+			addDependentProfile(&plan.SuppressedDeleteProfiles, "", root.profile)
+			for _, dep := range root.dependentProfiles {
+				addDependentProfile(&plan.SuppressedDeleteProfiles, "", dep)
+			}
 			continue
 		}
 		protected := protectedDescendantsForRoot(canonRoot, allDests)

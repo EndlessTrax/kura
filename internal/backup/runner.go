@@ -136,6 +136,12 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	var failedPhysical []string
 	var failedRaw []string
 	failedProfiles := make(map[string]bool)
+	pruningSkippedProfiles := make(map[string]bool)
+	for _, p := range plan.SuppressedDeleteProfiles {
+		if p != "" {
+			pruningSkippedProfiles[p] = true
+		}
+	}
 
 	for _, issue := range plan.Issues {
 		stats.ensure(issue.Profile).Errors++
@@ -246,6 +252,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 
 		if overlapsFailedSubtree(del, failedPhysical, failedRaw) {
 			ps.Skipped++
+			markProfileFailed(pruningSkippedProfiles, del.Profile, del.DependentProfiles)
 			summary.Skipped = append(summary.Skipped, SkippedEntry{
 				Profile:  del.Profile,
 				DestPath: del.DestPath,
@@ -298,7 +305,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		}
 	}
 
-	if hookErr := r.runHooks(ctx, plan, stats, failedProfiles, summary, opts); hookErr != nil {
+	if hookErr := r.runHooks(ctx, plan, stats, failedProfiles, pruningSkippedProfiles, summary, opts); hookErr != nil {
 		summary.Profiles = stats.finalize()
 		return summary, hookErr
 	}
@@ -348,6 +355,7 @@ func (r *Runner) runHooks(
 	plan *Plan,
 	stats *profileAccumulator,
 	failedProfiles map[string]bool,
+	pruningSkippedProfiles map[string]bool,
 	summary *Summary,
 	opts RunOptions,
 ) error {
@@ -404,6 +412,10 @@ func (r *Runner) runHooks(
 			appendSkippedHooks(summary, HookScopeProfile, name, hooks, "profile had backup errors")
 			continue
 		}
+		if pruningSkippedProfiles[name] {
+			appendSkippedHooks(summary, HookScopeProfile, name, hooks, "profile pruning skipped due to backup errors")
+			continue
+		}
 
 		var dest string
 		if plan.ProfileDestinations != nil {
@@ -451,6 +463,14 @@ func (r *Runner) runHookSequence(
 	for idx, h := range hooks {
 		if err := ctx.Err(); err != nil {
 			summary.Aborted = true
+			if ps != nil {
+				ps.Errors++
+			}
+			summary.Errors = append(summary.Errors, OperationError{
+				Profile:  profile,
+				DestPath: h.Workdir,
+				Err:      fmt.Errorf("post-backup hook %q: %w", h.Command, err),
+			})
 			appendSkippedHooks(summary, scope, profile, hooks[idx:], "backup run aborted")
 			return err
 		}
@@ -474,17 +494,18 @@ func (r *Runner) runHookSequence(
 			if cancelErr == nil {
 				cancelErr = fmt.Errorf("hook canceled: %w", err)
 				summary.Hooks[len(summary.Hooks)-1].Err = cancelErr
+			} else if !errors.Is(cancelErr, err) {
+				cancelErr = fmt.Errorf("hook canceled (%w): %w", cancelErr, err)
+				summary.Hooks[len(summary.Hooks)-1].Err = cancelErr
 			}
-			if onError != config.HookOnErrorWarn {
-				if ps != nil {
-					ps.Errors++
-				}
-				summary.Errors = append(summary.Errors, OperationError{
-					Profile:  profile,
-					DestPath: h.Workdir,
-					Err:      fmt.Errorf("post-backup hook %q: %w", h.Command, cancelErr),
-				})
+			if ps != nil {
+				ps.Errors++
 			}
+			summary.Errors = append(summary.Errors, OperationError{
+				Profile:  profile,
+				DestPath: h.Workdir,
+				Err:      fmt.Errorf("post-backup hook %q: %w", h.Command, cancelErr),
+			})
 			appendSkippedHooks(summary, scope, profile, hooks[idx+1:], "backup run aborted")
 			return err
 		}

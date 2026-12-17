@@ -352,4 +352,24 @@ func TestShellHookExecutor(t *testing.T) {
 			t.Fatalf("late file should not exist, statErr=%v", statErr)
 		}
 	})
+
+	t.Run("pre-start timeout classifies as hook timeout without wrapping DeadlineExceeded", func(t *testing.T) {
+		res := exec.RunHook(context.Background(), HookRequest{
+			Scope: HookScopeGlobal,
+			Hook: config.ResolvedHook{
+				Command: "echo never",
+				Workdir: t.TempDir(),
+				Timeout: time.Nanosecond,
+			},
+		})
+		if res.Err == nil || !strings.Contains(res.Err.Error(), "hook timed out") {
+			t.Fatalf("expected hook timed out error, got %+v", res)
+		}
+		if errors.Is(res.Err, context.DeadlineExceeded) {
+			t.Fatalf("pre-start hook timeout must not wrap context.DeadlineExceeded: %v", res.Err)
+		}
+		if res.ExitCode != -1 {
+			t.Fatalf("ExitCode = %d, want -1", res.ExitCode)
+		}
+	})
 }

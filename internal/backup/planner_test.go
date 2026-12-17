@@ -989,6 +989,9 @@ profiles:
 		if len(plan.Deletions) != 1 || plan.Deletions[0].DestPath != filepath.Join(destOther, "extra.txt") {
 			t.Fatalf("expected only unrelated ~/other/extra.txt deleted (and ~/.config suppressed), got %+v", plan.Deletions)
 		}
+		if !slices.Contains(plan.SuppressedDeleteProfiles, "alpha") {
+			t.Fatalf("expected SuppressedDeleteProfiles to include alpha, got %+v", plan.SuppressedDeleteProfiles)
+		}
 	})
 
 	t.Run("preserves ancestors of absent protected destinations while pruning unowned children", func(t *testing.T) {
@@ -1278,5 +1281,58 @@ profiles:
 	}
 	if plan.Deletions[0].Profile != "alpha" || !slices.Equal(plan.Deletions[0].DependentProfiles, []string{"beta"}) {
 		t.Fatalf("expected deletion owned by alpha with DependentProfiles=[beta], got %+v", plan.Deletions[0])
+	}
+}
+
+func TestPlannerPreservesSymlinkComponentsInConfigPath(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	realSub := filepath.Join(tmp, "real", "sub")
+	for _, d := range []string{home, realSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("zsh"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	realCfg := filepath.Join(tmp, "real", "config.yaml")
+	decoyCfg := filepath.Join(tmp, "config.yaml")
+	cfgYAML := "version: 1\ndefaults:\n  destination: \"~/Backups\"\nprofiles:\n  shell:\n    sources: [\"~/.zshrc\"]\n"
+	if err := os.WriteFile(realCfg, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("WriteFile realCfg: %v", err)
+	}
+	if err := os.WriteFile(decoyCfg, []byte("invalid: true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile decoyCfg: %v", err)
+	}
+	linkPath := filepath.Join(tmp, "link")
+	if err := os.Symlink(realSub, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	t.Chdir(tmp)
+	relThroughSymlink := "link" + string(filepath.Separator) + ".." + string(filepath.Separator) + "config.yaml"
+	cfg, err := config.Load(relThroughSymlink)
+	if err != nil {
+		t.Fatalf("config.Load(%q): %v", relThroughSymlink, err)
+	}
+
+	plan, err := NewPlanner().Plan(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if !strings.Contains(plan.ConfigPath, relThroughSymlink) {
+		t.Fatalf("expected symlink traversal components preserved in plan.ConfigPath, got %q", plan.ConfigPath)
+	}
+	gotEval, err := filepath.EvalSymlinks(plan.ConfigPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", plan.ConfigPath, err)
+	}
+	wantEval, err := filepath.EvalSymlinks(realCfg)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", realCfg, err)
+	}
+	if gotEval != wantEval {
+		t.Fatalf("resolved ConfigPath = %q, want %q (not decoy %q)", gotEval, wantEval, decoyCfg)
 	}
 }

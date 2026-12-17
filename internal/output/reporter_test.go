@@ -2,8 +2,10 @@ package output
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"runtime"
 	"strings"
@@ -638,6 +640,47 @@ func TestPrintBackupSummaryHooks(t *testing.T) {
 		}
 		if _, hasProfile := h1["profile"]; hasProfile {
 			t.Fatalf("expected global hook profile omitted, got %v", h1["profile"])
+		}
+
+		// Parent-canceled on_error: warn hook reports status=failed and avoids duplicate warning output.
+		out.Reset()
+		errOut.Reset()
+		canceledWarn := &backup.Summary{
+			Aborted:  true,
+			Profiles: []backup.ProfileSummary{{Profile: "shell", Errors: 1}},
+			Hooks: []backup.HookResult{
+				{
+					Scope:   backup.HookScopeProfile,
+					Profile: "shell",
+					Command: "sleep 30",
+					Workdir: "/bak/shell",
+					OnError: config.HookOnErrorWarn,
+					Err:     fmt.Errorf("hook canceled: %w", context.Canceled),
+				},
+			},
+			Errors: []backup.OperationError{
+				{Profile: "shell", DestPath: "/bak/shell", Err: fmt.Errorf("post-backup hook \"sleep 30\": %w", context.Canceled)},
+			},
+		}
+		if err := NewReporter(&out, &errOut, Options{}).PrintBackupSummary(canceledWarn); err != nil {
+			t.Fatalf("PrintBackupSummary canceledWarn human: %v", err)
+		}
+		if strings.Contains(errOut.String(), "warning (profile:shell)") || !strings.Contains(errOut.String(), "error (shell):") {
+			t.Fatalf("expected error without duplicate warning for canceled warn hook, stderr=%q", errOut.String())
+		}
+		out.Reset()
+		errOut.Reset()
+		if err := NewReporter(&out, &errOut, Options{JSON: true}).PrintBackupSummary(canceledWarn); err != nil {
+			t.Fatalf("PrintBackupSummary canceledWarn JSON: %v", err)
+		}
+		parsedCanceled := mustUnmarshalJSON(t, out.String())
+		canceledHooks, ok := parsedCanceled["hooks"].([]any)
+		if !ok || len(canceledHooks) != 1 {
+			t.Fatalf("unexpected canceled hooks JSON: %v", parsedCanceled["hooks"])
+		}
+		ch0, ok := canceledHooks[0].(map[string]any)
+		if !ok || ch0["status"] != "failed" {
+			t.Fatalf("expected status=failed for canceled warn hook, got %v", canceledHooks)
 		}
 	})
 }
