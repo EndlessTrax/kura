@@ -1186,7 +1186,7 @@ func TestRunnerHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("FailFast aborts immediately on profile hook failure", func(t *testing.T) {
+	t.Run("FailFast aborts immediately on profile hook failure and marks remaining hooks skipped", func(t *testing.T) {
 		plan := makePlan(t)
 		hookExec := &mockHookExecutor{
 			onHook: func(_ context.Context, req HookRequest) HookResult {
@@ -1211,9 +1211,18 @@ func TestRunnerHooks(t *testing.T) {
 		if len(hookExec.requests) != 1 {
 			t.Fatalf("expected FailFast to stop after alpha-1, executed %d hooks", len(hookExec.requests))
 		}
+		// alpha-1 failed, alpha-2, beta-1, global-1, global-2 marked skipped with "backup run aborted".
+		if len(summary.Hooks) != 5 {
+			t.Fatalf("len(summary.Hooks) = %d, want 5", len(summary.Hooks))
+		}
+		for idx := 1; idx < len(summary.Hooks); idx++ {
+			if !summary.Hooks[idx].Skipped || summary.Hooks[idx].SkipReason != "backup run aborted" {
+				t.Fatalf("expected summary.Hooks[%d] aborted-skipped, got %+v", idx, summary.Hooks[idx])
+			}
+		}
 	})
 
-	t.Run("parent context cancellation aborts hook execution", func(t *testing.T) {
+	t.Run("parent context cancellation records hook error and marks remaining hooks skipped", func(t *testing.T) {
 		plan := makePlan(t)
 		cancelCtx, cancel := context.WithCancel(context.Background())
 		hookExec := &mockHookExecutor{
@@ -1229,6 +1238,27 @@ func TestRunnerHooks(t *testing.T) {
 		}
 		if !summary.Aborted {
 			t.Fatal("expected summary.Aborted=true on context cancellation")
+		}
+		if len(summary.Errors) != 1 || summary.Errors[0].Profile != "alpha" {
+			t.Fatalf("expected cancellation recorded in summary.Errors for alpha, got %+v", summary.Errors)
+		}
+		var alphaSummary *ProfileSummary
+		for i := range summary.Profiles {
+			if summary.Profiles[i].Profile == "alpha" {
+				alphaSummary = &summary.Profiles[i]
+				break
+			}
+		}
+		if alphaSummary == nil || alphaSummary.Errors != 1 {
+			t.Fatalf("expected alpha profile Errors=1, got %+v", summary.Profiles)
+		}
+		if len(summary.Hooks) != 5 {
+			t.Fatalf("len(summary.Hooks) = %d, want 5", len(summary.Hooks))
+		}
+		for idx := 1; idx < len(summary.Hooks); idx++ {
+			if !summary.Hooks[idx].Skipped || summary.Hooks[idx].SkipReason != "backup run aborted" {
+				t.Fatalf("expected summary.Hooks[%d] aborted-skipped, got %+v", idx, summary.Hooks[idx])
+			}
 		}
 	})
 
@@ -1251,6 +1281,131 @@ func TestRunnerHooks(t *testing.T) {
 		}
 		if summary.Aborted || len(hookExec.requests) != 5 {
 			t.Fatalf("expected run to continue through all hooks, aborted=%v requests=%d", summary.Aborted, len(hookExec.requests))
+		}
+	})
+
+	t.Run("skips hooks for dependent profiles when deduplicated operation fails without double-counting errors", func(t *testing.T) {
+		home := t.TempDir()
+		sharedFile := filepath.Join(home, ".zshrc")
+		if err := os.WriteFile(sharedFile, []byte("zsh"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		cfg, err := config.LoadFromReader(strings.NewReader(`
+version: 1
+defaults:
+  destination: "~/Backups"
+  sources:
+    - "~/.zshrc"
+hooks:
+  post_backup:
+    - "echo global"
+profiles:
+  alpha:
+    hooks:
+      post_backup:
+        - "echo alpha"
+  beta:
+    hooks:
+      post_backup:
+        - "echo beta"
+`), config.LoadOptions{ConfigPath: filepath.Join(home, "kura.yaml"), HomeDir: home})
+		if err != nil {
+			t.Fatalf("LoadFromReader: %v", err)
+		}
+
+		plan, err := NewPlanner().Plan(ctx, cfg, nil)
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+
+		copier := &mockCopier{
+			onFile: func(_ context.Context, _, _ string) (fsutil.CopyMethod, error) {
+				return "", errors.New("disk full")
+			},
+		}
+		hookExec := &mockHookExecutor{}
+
+		summary, runErr := NewRunner().Run(ctx, plan, copier, RunOptions{HookExecutor: hookExec})
+		var rtErr *RuntimeError
+		if !errors.As(runErr, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", runErr, runErr)
+		}
+		if len(hookExec.requests) != 0 {
+			t.Fatalf("expected 0 hooks executed when shared operation failed, got %+v", hookExec.requests)
+		}
+		if len(summary.Hooks) != 3 {
+			t.Fatalf("len(summary.Hooks) = %d, want 3", len(summary.Hooks))
+		}
+		for _, h := range summary.Hooks {
+			if !h.Skipped {
+				t.Fatalf("expected hook %+v to be skipped", h)
+			}
+		}
+		if summary.Hooks[0].SkipReason != "profile had backup errors" || summary.Hooks[1].SkipReason != "profile had backup errors" {
+			t.Fatalf("expected alpha and beta profile hooks skipped with backup errors, got %+v", summary.Hooks[:2])
+		}
+		if summary.Profiles[0].Errors != 1 || summary.Profiles[1].Errors != 0 {
+			t.Fatalf("expected alpha Errors=1 and beta Errors=0 (no double count), got %+v", summary.Profiles)
+		}
+	})
+
+	t.Run("records skipped hooks on PlanIssue and Operation FailFast abort paths and respects NoHooks", func(t *testing.T) {
+		for _, dryRun := range []bool{false, true} {
+			planIssue := makePlan(t)
+			planIssue.Issues = []PlanIssue{{Profile: "alpha", SourcePath: "/missing", Err: os.ErrNotExist}}
+
+			hookExec := &mockHookExecutor{}
+			summary, err := NewRunner().Run(ctx, planIssue, &mockCopier{}, RunOptions{
+				DryRun:       dryRun,
+				FailFast:     true,
+				HookExecutor: hookExec,
+			})
+			var rtErr *RuntimeError
+			if !errors.As(err, &rtErr) || !summary.Aborted {
+				t.Fatalf("dryRun=%v expected aborted *RuntimeError, got summary=%+v err=%v", dryRun, summary, err)
+			}
+			if len(hookExec.requests) != 0 || len(summary.Hooks) != 5 {
+				t.Fatalf("dryRun=%v expected 5 aborted-skipped hooks, got requests=%d hooks=%+v", dryRun, len(hookExec.requests), summary.Hooks)
+			}
+			for _, h := range summary.Hooks {
+				if !h.Skipped || h.DryRun || h.SkipReason != "backup run aborted" {
+					t.Fatalf("dryRun=%v expected Skipped=true DryRun=false reason='backup run aborted', got %+v", dryRun, h)
+				}
+			}
+
+			summaryNoHooks, _ := NewRunner().Run(ctx, planIssue, &mockCopier{}, RunOptions{
+				DryRun:       dryRun,
+				FailFast:     true,
+				NoHooks:      true,
+				HookExecutor: hookExec,
+			})
+			if len(summaryNoHooks.Hooks) != 0 {
+				t.Fatalf("dryRun=%v expected 0 hooks with NoHooks=true, got %+v", dryRun, summaryNoHooks.Hooks)
+			}
+		}
+
+		planOp := makePlan(t)
+		hookExec := &mockHookExecutor{}
+		summary, err := NewRunner().Run(ctx, planOp, &mockCopier{
+			onFile: func(_ context.Context, _, _ string) (fsutil.CopyMethod, error) {
+				return "", errors.New("copy boom")
+			},
+		}, RunOptions{
+			FailFast:     true,
+			HookExecutor: hookExec,
+		})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) || !summary.Aborted {
+			t.Fatalf("expected aborted *RuntimeError, got summary=%+v err=%v", summary, err)
+		}
+		if len(hookExec.requests) != 0 || len(summary.Hooks) != 5 {
+			t.Fatalf("expected 5 skipped hooks on op fail-fast abort, got %d (%+v)", len(summary.Hooks), summary.Hooks)
+		}
+		for _, h := range summary.Hooks {
+			if !h.Skipped || h.SkipReason != "backup run aborted" {
+				t.Fatalf("expected skipped aborted hook, got %+v", h)
+			}
 		}
 	})
 }

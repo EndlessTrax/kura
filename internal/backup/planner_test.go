@@ -1200,8 +1200,12 @@ profiles:
 	if err != nil {
 		t.Fatalf("Plan(all): %v", err)
 	}
-	if planAll.ConfigPath != "test-config.yaml" {
-		t.Fatalf("ConfigPath = %q, want test-config.yaml", planAll.ConfigPath)
+	wantConfigPath, err := filepath.Abs("test-config.yaml")
+	if err != nil {
+		t.Fatalf("filepath.Abs: %v", err)
+	}
+	if planAll.ConfigPath != wantConfigPath {
+		t.Fatalf("ConfigPath = %q, want %q", planAll.ConfigPath, wantConfigPath)
 	}
 	if planAll.DefaultDestination != filepath.Join(home, "Backups", "default") {
 		t.Fatalf("DefaultDestination = %q", planAll.DefaultDestination)
@@ -1225,5 +1229,54 @@ profiles:
 	}
 	if len(planBeta.ProfileHooks["beta"]) != 1 || len(planBeta.GlobalHooks) != 1 {
 		t.Fatalf("expected beta profile hook and global hook, got profile=%+v global=%+v", planBeta.ProfileHooks, planBeta.GlobalHooks)
+	}
+}
+
+func TestPlannerTracksDependentProfilesOnDeduplicatedEntries(t *testing.T) {
+	home := t.TempDir()
+	sharedDir := filepath.Join(home, ".config", "shared")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedDir, "app.conf"), []byte("ok"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	staleFile := filepath.Join(home, "Backups", ".config", "shared", "stale.conf")
+	if err := os.MkdirAll(filepath.Dir(staleFile), 0o755); err != nil {
+		t.Fatalf("MkdirAll dest: %v", err)
+	}
+	if err := os.WriteFile(staleFile, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("WriteFile stale: %v", err)
+	}
+
+	cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups"
+  delete_extraneous: true
+  sources:
+    - "~/.config/shared"
+profiles:
+  alpha: {}
+  beta: {}
+`)
+
+	plan, err := NewPlanner().Plan(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if len(plan.Operations) != 2 {
+		t.Fatalf("expected 2 deduplicated operations (dir + file), got %+v", plan.Operations)
+	}
+	for _, op := range plan.Operations {
+		if op.Profile != "alpha" || !slices.Equal(op.DependentProfiles, []string{"beta"}) {
+			t.Fatalf("expected op owned by alpha with DependentProfiles=[beta], got %+v", op)
+		}
+	}
+	if len(plan.Deletions) != 1 {
+		t.Fatalf("expected 1 deduplicated deletion, got %+v", plan.Deletions)
+	}
+	if plan.Deletions[0].Profile != "alpha" || !slices.Equal(plan.Deletions[0].DependentProfiles, []string{"beta"}) {
+		t.Fatalf("expected deletion owned by alpha with DependentProfiles=[beta], got %+v", plan.Deletions[0])
 	}
 }

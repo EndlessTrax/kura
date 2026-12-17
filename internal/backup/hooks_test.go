@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -214,6 +215,141 @@ func TestShellHookExecutor(t *testing.T) {
 		}
 		if len(res.Stderr) != wantLen || !strings.HasSuffix(res.Stderr, hookTruncationMarker) {
 			t.Fatalf("unexpected Stderr len=%d want=%d hasSuffix=%v", len(res.Stderr), wantLen, strings.HasSuffix(res.Stderr, hookTruncationMarker))
+		}
+	})
+
+	t.Run("kills redirected backgrounded child after shell exits zero", func(t *testing.T) {
+		workdir := t.TempDir()
+		pidFile := filepath.Join(workdir, "child.pid")
+		lateFile := filepath.Join(workdir, "late")
+
+		start := time.Now()
+		res := exec.RunHook(context.Background(), HookRequest{
+			Scope: HookScopeGlobal,
+			Hook: config.ResolvedHook{
+				Command: `(sleep 30; touch late) >/dev/null 2>&1 & echo $! > child.pid`,
+				Workdir: workdir,
+				Timeout: 5 * time.Second,
+			},
+		})
+		elapsed := time.Since(start)
+		if res.Err != nil || res.ExitCode != 0 {
+			t.Fatalf("unexpected error: err=%v exit=%d", res.Err, res.ExitCode)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("RunHook blocked on redirected background child: %v", elapsed)
+		}
+
+		pidBytes, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("expected child.pid written: %v", err)
+		}
+		childPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if err != nil || childPID <= 0 {
+			t.Fatalf("invalid child PID %q: %v", string(pidBytes), err)
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for {
+			killErr := syscall.Kill(childPID, 0)
+			if errors.Is(killErr, syscall.ESRCH) {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(childPID, syscall.SIGKILL)
+				t.Fatalf("redirected background child %d survived shell exit (err=%v)", childPID, killErr)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, statErr := os.Stat(lateFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("late file should not exist, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("timeout kills pipe-holding background child before WaitDelay", func(t *testing.T) {
+		workdir := t.TempDir()
+		pidFile := filepath.Join(workdir, "child.pid")
+
+		start := time.Now()
+		res := exec.RunHook(context.Background(), HookRequest{
+			Scope: HookScopeGlobal,
+			Hook: config.ResolvedHook{
+				Command: `(sleep 30; touch late) & echo $! > child.pid`,
+				Workdir: workdir,
+				Timeout: 250 * time.Millisecond,
+			},
+		})
+		elapsed := time.Since(start)
+		if elapsed > 1500*time.Millisecond {
+			t.Fatalf("timeout took too long: %v", elapsed)
+		}
+		if res.Err == nil || !strings.Contains(res.Err.Error(), "hook timed out") {
+			t.Fatalf("expected hook timed out error, got %+v", res)
+		}
+
+		pidBytes, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("expected child.pid written: %v", err)
+		}
+		childPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if err != nil || childPID <= 0 {
+			t.Fatalf("invalid child PID %q: %v", string(pidBytes), err)
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for {
+			killErr := syscall.Kill(childPID, 0)
+			if errors.Is(killErr, syscall.ESRCH) {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(childPID, syscall.SIGKILL)
+				t.Fatalf("pipe-holding child %d survived timeout (err=%v)", childPID, killErr)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	t.Run("WaitDelay expiration kills pipe-holding background child and returns error", func(t *testing.T) {
+		workdir := t.TempDir()
+		pidFile := filepath.Join(workdir, "child.pid")
+		lateFile := filepath.Join(workdir, "late")
+
+		res := exec.RunHook(context.Background(), HookRequest{
+			Scope: HookScopeGlobal,
+			Hook: config.ResolvedHook{
+				Command: `(sleep 30; touch late) & echo $! > child.pid`,
+				Workdir: workdir,
+				Timeout: 10 * time.Second,
+			},
+		})
+		if !errors.Is(res.Err, osexec.ErrWaitDelay) {
+			t.Fatalf("expected ErrWaitDelay error when pipe-holding child outlives shell, got %+v", res)
+		}
+
+		pidBytes, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Fatalf("expected child.pid written: %v", err)
+		}
+		childPID, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+		if err != nil || childPID <= 0 {
+			t.Fatalf("invalid child PID %q: %v", string(pidBytes), err)
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for {
+			killErr := syscall.Kill(childPID, 0)
+			if errors.Is(killErr, syscall.ESRCH) {
+				break
+			}
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(childPID, syscall.SIGKILL)
+				t.Fatalf("pipe-holding child %d survived WaitDelay expiry (err=%v)", childPID, killErr)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if _, statErr := os.Stat(lateFile); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("late file should not exist, statErr=%v", statErr)
 		}
 	})
 }

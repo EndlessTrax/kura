@@ -149,15 +149,43 @@ func (e *ShellHookExecutor) RunHook(ctx context.Context, req HookRequest) HookRe
 	cmd.Stderr = stderrBuf
 
 	start := time.Now()
-	runErr := cmd.Run()
+	if startErr := cmd.Start(); startErr != nil {
+		res.Duration = time.Since(start)
+		if ctx.Err() != nil {
+			res.ExitCode = -1
+			res.Err = fmt.Errorf("hook canceled: %w", ctx.Err())
+			return res
+		}
+		res.ExitCode = -1
+		res.Err = fmt.Errorf("start hook: %w", startErr)
+		return res
+	}
+
+	pgid := cmd.Process.Pid
+	waitDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	go func() {
+		defer close(watcherDone)
+		select {
+		case <-hookCtx.Done():
+			if pgid > 0 {
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			}
+		case <-waitDone:
+		}
+	}()
+
+	runErr := cmd.Wait()
+	close(waitDone)
+	<-watcherDone
+	if pgid > 0 {
+		// Tear down any backgrounded descendants left in the hook's process group
+		// after the shell exited (including WaitDelay pipe-drain expirations).
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}
 	res.Duration = time.Since(start)
 	res.Stdout = stdoutBuf.String()
 	res.Stderr = stderrBuf.String()
-
-	if runErr == nil {
-		res.ExitCode = 0
-		return res
-	}
 
 	if ctx.Err() != nil {
 		res.ExitCode = -1
@@ -167,6 +195,10 @@ func (e *ShellHookExecutor) RunHook(ctx context.Context, req HookRequest) HookRe
 	if errors.Is(hookCtx.Err(), context.DeadlineExceeded) {
 		res.ExitCode = -1
 		res.Err = fmt.Errorf("hook timed out after %s", timeout)
+		return res
+	}
+	if runErr == nil {
+		res.ExitCode = 0
 		return res
 	}
 

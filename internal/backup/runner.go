@@ -135,16 +135,24 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 
 	var failedPhysical []string
 	var failedRaw []string
+	failedProfiles := make(map[string]bool)
 
 	for _, issue := range plan.Issues {
 		stats.ensure(issue.Profile).Errors++
-		summary.Errors = append(summary.Errors, OperationError(issue))
+		markProfileFailed(failedProfiles, issue.Profile, issue.DependentProfiles)
+		summary.Errors = append(summary.Errors, OperationError{
+			Profile:    issue.Profile,
+			SourcePath: issue.SourcePath,
+			DestPath:   issue.DestPath,
+			Err:        issue.Err,
+		})
 		if issue.DestPath != "" {
 			failedPhysical = append(failedPhysical, physicalDestPath(issue.DestPath))
 			failedRaw = append(failedRaw, filepath.Clean(issue.DestPath))
 		}
 		if opts.FailFast {
 			summary.Aborted = true
+			recordAbortedHooks(plan, summary, opts)
 			summary.Profiles = stats.finalize()
 			return summary, &RuntimeError{
 				Count: len(summary.Errors),
@@ -156,6 +164,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	for _, op := range plan.Operations {
 		if err := ctx.Err(); err != nil {
 			summary.Aborted = true
+			recordAbortedHooks(plan, summary, opts)
 			summary.Profiles = stats.finalize()
 			return summary, err
 		}
@@ -175,12 +184,14 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		if opErr != nil {
 			if errors.Is(opErr, context.Canceled) || errors.Is(opErr, context.DeadlineExceeded) {
 				summary.Aborted = true
+				recordAbortedHooks(plan, summary, opts)
 				summary.Profiles = stats.finalize()
 				return summary, opErr
 			}
 
 			opErr = macos.AnnotateTCCError(op.DestPath, opErr)
 			ps.Errors++
+			markProfileFailed(failedProfiles, op.Profile, op.DependentProfiles)
 			failedPhysical = append(failedPhysical, physicalDestPath(op.DestPath))
 			failedRaw = append(failedRaw, filepath.Clean(op.DestPath))
 			summary.Results = append(summary.Results, OperationResult{
@@ -196,6 +207,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 			})
 			if opts.FailFast {
 				summary.Aborted = true
+				recordAbortedHooks(plan, summary, opts)
 				summary.Profiles = stats.finalize()
 				return summary, &RuntimeError{
 					Count: len(summary.Errors),
@@ -215,6 +227,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	for _, del := range plan.Deletions {
 		if err := ctx.Err(); err != nil {
 			summary.Aborted = true
+			recordAbortedHooks(plan, summary, opts)
 			summary.Profiles = stats.finalize()
 			return summary, err
 		}
@@ -249,12 +262,14 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		if delErr != nil {
 			if errors.Is(delErr, context.Canceled) || errors.Is(delErr, context.DeadlineExceeded) {
 				summary.Aborted = true
+				recordAbortedHooks(plan, summary, opts)
 				summary.Profiles = stats.finalize()
 				return summary, delErr
 			}
 
 			delErr = macos.AnnotateTCCError(del.DestPath, delErr)
 			ps.Errors++
+			markProfileFailed(failedProfiles, del.Profile, del.DependentProfiles)
 			summary.DeleteResults = append(summary.DeleteResults, DeleteResult{
 				Operation: del,
 				Err:       delErr,
@@ -266,6 +281,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 			})
 			if opts.FailFast {
 				summary.Aborted = true
+				recordAbortedHooks(plan, summary, opts)
 				summary.Profiles = stats.finalize()
 				return summary, &RuntimeError{
 					Count: len(summary.Errors),
@@ -282,7 +298,7 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		}
 	}
 
-	if hookErr := r.runHooks(ctx, plan, stats, summary, opts); hookErr != nil {
+	if hookErr := r.runHooks(ctx, plan, stats, failedProfiles, summary, opts); hookErr != nil {
 		summary.Profiles = stats.finalize()
 		return summary, hookErr
 	}
@@ -298,10 +314,40 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	return summary, nil
 }
 
+func markProfileFailed(failed map[string]bool, owner string, dependents []string) {
+	if owner != "" {
+		failed[owner] = true
+	}
+	for _, p := range dependents {
+		if p != "" {
+			failed[p] = true
+		}
+	}
+}
+
+func appendSkippedHooks(summary *Summary, scope HookScope, profile string, hooks []config.ResolvedHook, reason string) {
+	for _, h := range hooks {
+		summary.Hooks = append(summary.Hooks, skippedHookResult(scope, profile, h, reason))
+	}
+}
+
+func recordAbortedHooks(plan *Plan, summary *Summary, opts RunOptions) {
+	if opts.NoHooks {
+		return
+	}
+	sortedProfiles := slices.Clone(plan.Profiles)
+	slices.Sort(sortedProfiles)
+	for _, name := range sortedProfiles {
+		appendSkippedHooks(summary, HookScopeProfile, name, plan.ProfileHooks[name], "backup run aborted")
+	}
+	appendSkippedHooks(summary, HookScopeGlobal, "", plan.GlobalHooks, "backup run aborted")
+}
+
 func (r *Runner) runHooks(
 	ctx context.Context,
 	plan *Plan,
 	stats *profileAccumulator,
+	failedProfiles map[string]bool,
 	summary *Summary,
 	opts RunOptions,
 ) error {
@@ -342,17 +388,20 @@ func (r *Runner) runHooks(
 		hookExec = NewShellHookExecutor()
 	}
 
+	var abortErr error
 	for _, name := range sortedProfiles {
 		hooks := plan.ProfileHooks[name]
 		if len(hooks) == 0 {
 			continue
 		}
+		if abortErr != nil {
+			appendSkippedHooks(summary, HookScopeProfile, name, hooks, "backup run aborted")
+			continue
+		}
 
 		ps := stats.ensure(name)
-		if ps.Errors > 0 {
-			for _, h := range hooks {
-				summary.Hooks = append(summary.Hooks, skippedHookResult(HookScopeProfile, name, h, "profile had backup errors"))
-			}
+		if ps.Errors > 0 || failedProfiles[name] {
+			appendSkippedHooks(summary, HookScopeProfile, name, hooks, "profile had backup errors")
 			continue
 		}
 
@@ -362,23 +411,21 @@ func (r *Runner) runHooks(
 		}
 		env := buildHookEnv(plan.ConfigPath, sortedProfiles, name, dest, ps.Copied, ps.Deleted, ps.Errors)
 		if err := r.runHookSequence(ctx, hookExec, HookScopeProfile, name, hooks, env, ps, opts.FailFast, summary); err != nil {
-			return err
+			abortErr = err
 		}
 	}
 
 	if len(plan.GlobalHooks) == 0 {
-		return nil
+		return abortErr
 	}
 
-	if summary.HasErrors() || summary.Aborted {
+	if abortErr != nil || summary.HasErrors() || summary.Aborted {
 		reason := "backup run had errors"
-		if summary.Aborted {
+		if abortErr != nil || summary.Aborted {
 			reason = "backup run aborted"
 		}
-		for _, h := range plan.GlobalHooks {
-			summary.Hooks = append(summary.Hooks, skippedHookResult(HookScopeGlobal, "", h, reason))
-		}
-		return nil
+		appendSkippedHooks(summary, HookScopeGlobal, "", plan.GlobalHooks, reason)
+		return abortErr
 	}
 
 	var totalCopied, totalDeleted int
@@ -404,6 +451,7 @@ func (r *Runner) runHookSequence(
 	for idx, h := range hooks {
 		if err := ctx.Err(); err != nil {
 			summary.Aborted = true
+			appendSkippedHooks(summary, scope, profile, hooks[idx:], "backup run aborted")
 			return err
 		}
 
@@ -422,6 +470,22 @@ func (r *Runner) runHookSequence(
 
 		if err := ctx.Err(); err != nil {
 			summary.Aborted = true
+			cancelErr := res.Err
+			if cancelErr == nil {
+				cancelErr = fmt.Errorf("hook canceled: %w", err)
+				summary.Hooks[len(summary.Hooks)-1].Err = cancelErr
+			}
+			if onError != config.HookOnErrorWarn {
+				if ps != nil {
+					ps.Errors++
+				}
+				summary.Errors = append(summary.Errors, OperationError{
+					Profile:  profile,
+					DestPath: h.Workdir,
+					Err:      fmt.Errorf("post-backup hook %q: %w", h.Command, cancelErr),
+				})
+			}
+			appendSkippedHooks(summary, scope, profile, hooks[idx+1:], "backup run aborted")
 			return err
 		}
 
@@ -437,14 +501,13 @@ func (r *Runner) runHookSequence(
 			})
 			if failFast {
 				summary.Aborted = true
+				appendSkippedHooks(summary, scope, profile, hooks[idx+1:], "backup run aborted")
 				return &RuntimeError{
 					Count: len(summary.Errors),
 					Err:   hookErr,
 				}
 			}
-			for _, rem := range hooks[idx+1:] {
-				summary.Hooks = append(summary.Hooks, skippedHookResult(scope, profile, rem, "previous hook failed"))
-			}
+			appendSkippedHooks(summary, scope, profile, hooks[idx+1:], "previous hook failed")
 			break
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func loadStarter(t *testing.T) []byte {
@@ -687,6 +688,111 @@ profiles:
 		code, _, stderr = runCLI(t, home, "-c", cfgPath, "backup")
 		if code != ExitUsage {
 			t.Fatalf("defaults.hooks exit=%d, want 2 (stderr=%q)", code, stderr)
+		}
+	})
+
+	t.Run("normalizes relative -c path in KURA_CONFIG_PATH for hooks", func(t *testing.T) {
+		writeCfg(`
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - 'test -f "$KURA_CONFIG_PATH" && printf "%s" "$KURA_CONFIG_PATH"'
+`)
+		starter := loadStarter(t)
+		t.Chdir(home)
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+		var stdoutBuf, stderrBuf bytes.Buffer
+		code := Execute(context.Background(), []string{"-c", "./kura.yaml", "--json", "backup"}, AppOptions{
+			Version:       "0.1.0-test",
+			Commit:        "deadbeef",
+			Date:          "2026-12-04",
+			StarterConfig: starter,
+			Stdout:        &stdoutBuf,
+			Stderr:        &stderrBuf,
+		})
+		stdout := stdoutBuf.String()
+		stderr := stderrBuf.String()
+		if code != ExitSuccess || stderr != "" {
+			t.Fatalf("relative -c backup code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		parsed := decodeSingleJSON(t, stdout)
+		hooks, ok := parsed["hooks"].([]any)
+		if !ok || len(hooks) != 1 {
+			t.Fatalf("expected 1 hook in JSON output, got %v", parsed)
+		}
+		h0, ok := hooks[0].(map[string]any)
+		if !ok {
+			t.Fatalf("hook[0] unexpected type: %T", hooks[0])
+		}
+		gotCfgPath, _ := h0["stdout"].(string)
+		wantAbsCfg, err := filepath.EvalSymlinks(cfgPath)
+		if err != nil {
+			t.Fatalf("EvalSymlinks: %v", err)
+		}
+		gotEvalCfg, err := filepath.EvalSymlinks(gotCfgPath)
+		if err != nil {
+			t.Fatalf("EvalSymlinks(%q): %v", gotCfgPath, err)
+		}
+		if !filepath.IsAbs(gotCfgPath) || gotEvalCfg != wantAbsCfg {
+			t.Fatalf("KURA_CONFIG_PATH = %q (resolved %q), want %q", gotCfgPath, gotEvalCfg, wantAbsCfg)
+		}
+	})
+
+	t.Run("quiet canceled on_error fail hook prints error to stderr", func(t *testing.T) {
+		startedFile := filepath.Join(destDir, "hook.started")
+		_ = os.Remove(startedFile)
+
+		writeCfg(`
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - command: "touch hook.started && sleep 30"
+          on_error: fail
+`)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(startedFile); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		t.Setenv("HOME", home)
+		t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+		var stdout, stderr bytes.Buffer
+		code := Execute(ctx, []string{"-c", cfgPath, "--quiet", "backup"}, AppOptions{
+			Version:       "0.1.0-test",
+			Commit:        "deadbeef",
+			Date:          "2026-12-04",
+			StarterConfig: loadStarter(t),
+			Stdout:        &stdout,
+			Stderr:        &stderr,
+		})
+		if code != ExitRuntime {
+			t.Fatalf("canceled quiet backup exit=%d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "error (shell):") || !strings.Contains(stderr.String(), "post-backup hook") {
+			t.Fatalf("expected error diagnostic on stderr under --quiet, got %q", stderr.String())
 		}
 	})
 }
