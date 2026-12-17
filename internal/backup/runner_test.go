@@ -6,9 +6,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/EndlessTrax/kura/internal/config"
 	"github.com/EndlessTrax/kura/internal/fsutil"
@@ -913,6 +915,342 @@ profiles:
 		}
 		if summary.Profiles[0].Deleted != 1 || summary.Profiles[0].Skipped != 1 {
 			t.Fatalf("unexpected profile counts: %+v", summary.Profiles[0])
+		}
+	})
+}
+
+type mockHookExecutor struct {
+	requests []HookRequest
+	onHook   func(ctx context.Context, req HookRequest) HookResult
+}
+
+func (m *mockHookExecutor) RunHook(ctx context.Context, req HookRequest) HookResult {
+	m.requests = append(m.requests, req)
+	if m.onHook != nil {
+		return m.onHook(ctx, req)
+	}
+	return HookResult{
+		Scope:   req.Scope,
+		Profile: req.Profile,
+		Command: req.Hook.Command,
+		Workdir: req.Hook.Workdir,
+		OnError: req.Hook.OnError,
+	}
+}
+
+func TestRunnerHooks(t *testing.T) {
+	ctx := context.Background()
+
+	makePlan := func(t *testing.T) *Plan {
+		t.Helper()
+		root := t.TempDir()
+		defDest := filepath.Join(root, "default")
+		alphaDest := filepath.Join(root, "alpha")
+		betaDest := filepath.Join(root, "beta")
+		return &Plan{
+			ConfigPath:         "/etc/kura.yaml",
+			DefaultDestination: defDest,
+			Profiles:           []string{"beta", "alpha"},
+			ProfileDestinations: map[string]string{
+				"alpha": alphaDest,
+				"beta":  betaDest,
+			},
+			ProfileHooks: map[string][]config.ResolvedHook{
+				"alpha": {
+					{Command: "alpha-1", Workdir: alphaDest, Timeout: 5 * time.Second, OnError: config.HookOnErrorFail},
+					{Command: "alpha-2", Workdir: alphaDest, Timeout: 5 * time.Second, OnError: config.HookOnErrorFail},
+				},
+				"beta": {
+					{Command: "beta-1", Workdir: betaDest, Timeout: 5 * time.Second, OnError: config.HookOnErrorFail},
+				},
+			},
+			GlobalHooks: []config.ResolvedHook{
+				{Command: "global-1", Workdir: defDest, Timeout: 5 * time.Second, OnError: config.HookOnErrorFail},
+				{Command: "global-2", Workdir: defDest, Timeout: 5 * time.Second, OnError: config.HookOnErrorFail},
+			},
+			Operations: []Operation{
+				{Profile: "alpha", SourcePath: "/src/a", DestPath: filepath.Join(alphaDest, "a"), Kind: KindFile},
+				{Profile: "beta", SourcePath: "/src/b", DestPath: filepath.Join(betaDest, "b"), Kind: KindFile},
+			},
+		}
+	}
+
+	t.Run("runs sorted profile hooks before global hooks and injects KURA_* env", func(t *testing.T) {
+		plan := makePlan(t)
+		copier := &mockCopier{}
+		hookExec := &mockHookExecutor{}
+
+		summary, err := NewRunner().Run(ctx, plan, copier, RunOptions{HookExecutor: hookExec})
+		if err != nil {
+			t.Fatalf("Run unexpected error: %v", err)
+		}
+
+		gotOrder := make([]string, 0, len(hookExec.requests))
+		for _, req := range hookExec.requests {
+			gotOrder = append(gotOrder, req.Hook.Command)
+		}
+		wantOrder := []string{"alpha-1", "alpha-2", "beta-1", "global-1", "global-2"}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("hook execution order = %v, want %v", gotOrder, wantOrder)
+		}
+		if len(summary.Hooks) != 5 {
+			t.Fatalf("len(summary.Hooks) = %d, want 5", len(summary.Hooks))
+		}
+
+		alphaEnv := hookExec.requests[0].Env
+		for _, want := range []string{
+			"KURA_CONFIG_PATH=/etc/kura.yaml",
+			"KURA_PROFILES=alpha,beta",
+			"KURA_PROFILE=alpha",
+			"KURA_DESTINATION=" + plan.ProfileDestinations["alpha"],
+			"KURA_COPIED=1",
+			"KURA_DELETED=0",
+			"KURA_ERRORS=0",
+			"KURA_DRY_RUN=false",
+		} {
+			if !slices.Contains(alphaEnv, want) {
+				t.Fatalf("alpha env missing %q in %v", want, alphaEnv)
+			}
+		}
+
+		globalEnv := hookExec.requests[3].Env
+		for _, want := range []string{
+			"KURA_CONFIG_PATH=/etc/kura.yaml",
+			"KURA_PROFILES=alpha,beta",
+			"KURA_PROFILE=",
+			"KURA_DESTINATION=" + plan.DefaultDestination,
+			"KURA_COPIED=2",
+			"KURA_DELETED=0",
+			"KURA_ERRORS=0",
+			"KURA_DRY_RUN=false",
+		} {
+			if !slices.Contains(globalEnv, want) {
+				t.Fatalf("global env missing %q in %v", want, globalEnv)
+			}
+		}
+	})
+
+	t.Run("NoHooks skips all hooks even in DryRun", func(t *testing.T) {
+		for _, dryRun := range []bool{false, true} {
+			hookExec := &mockHookExecutor{}
+			summary, err := NewRunner().Run(ctx, makePlan(t), &mockCopier{}, RunOptions{
+				DryRun:       dryRun,
+				NoHooks:      true,
+				HookExecutor: hookExec,
+			})
+			if err != nil {
+				t.Fatalf("Run(dryRun=%v) unexpected error: %v", dryRun, err)
+			}
+			if len(hookExec.requests) != 0 || len(summary.Hooks) != 0 {
+				t.Fatalf("expected zero hooks when NoHooks=true, requests=%d summary.Hooks=%d", len(hookExec.requests), len(summary.Hooks))
+			}
+		}
+	})
+
+	t.Run("DryRun records planned hooks without invoking executor", func(t *testing.T) {
+		hookExec := &mockHookExecutor{}
+		summary, err := NewRunner().Run(ctx, makePlan(t), nil, RunOptions{
+			DryRun:       true,
+			HookExecutor: hookExec,
+		})
+		if err != nil {
+			t.Fatalf("Run DryRun unexpected error: %v", err)
+		}
+		if len(hookExec.requests) != 0 {
+			t.Fatalf("expected 0 HookExecutor calls under DryRun, got %d", len(hookExec.requests))
+		}
+		if len(summary.Hooks) != 5 {
+			t.Fatalf("len(summary.Hooks) = %d, want 5", len(summary.Hooks))
+		}
+		for _, h := range summary.Hooks {
+			if !h.DryRun {
+				t.Fatalf("expected DryRun=true on hook %+v", h)
+			}
+		}
+	})
+
+	t.Run("skips profile hooks on profile backup error and skips global hooks on run error", func(t *testing.T) {
+		plan := makePlan(t)
+		copier := &mockCopier{
+			onFile: func(_ context.Context, src, _ string) (fsutil.CopyMethod, error) {
+				if src == "/src/a" {
+					return "", errors.New("copy a failed")
+				}
+				return fsutil.CopyMethodClonefile, nil
+			},
+		}
+		hookExec := &mockHookExecutor{}
+
+		summary, err := NewRunner().Run(ctx, plan, copier, RunOptions{HookExecutor: hookExec})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", err, err)
+		}
+
+		// Only beta-1 should execute; alpha-1, alpha-2, global-1, global-2 are skipped.
+		if len(hookExec.requests) != 1 || hookExec.requests[0].Hook.Command != "beta-1" {
+			t.Fatalf("expected only beta-1 executed, got %+v", hookExec.requests)
+		}
+		if len(summary.Hooks) != 5 {
+			t.Fatalf("len(summary.Hooks) = %d, want 5", len(summary.Hooks))
+		}
+		if !summary.Hooks[0].Skipped || !summary.Hooks[1].Skipped || summary.Hooks[2].Skipped || !summary.Hooks[3].Skipped || !summary.Hooks[4].Skipped {
+			t.Fatalf("unexpected skipped states: %+v", summary.Hooks)
+		}
+	})
+
+	t.Run("on_error warn records error on HookResult without failing run or blocking remaining hooks", func(t *testing.T) {
+		plan := makePlan(t)
+		plan.ProfileHooks["alpha"][0].OnError = config.HookOnErrorWarn
+		plan.GlobalHooks[0].OnError = config.HookOnErrorWarn
+
+		hookExec := &mockHookExecutor{
+			onHook: func(_ context.Context, req HookRequest) HookResult {
+				if req.Hook.Command == "alpha-1" || req.Hook.Command == "global-1" {
+					return HookResult{ExitCode: 1, Err: errors.New("warn failure")}
+				}
+				return HookResult{}
+			},
+		}
+
+		summary, err := NewRunner().Run(ctx, plan, &mockCopier{}, RunOptions{HookExecutor: hookExec})
+		if err != nil {
+			t.Fatalf("expected nil error with on_error=warn, got %v", err)
+		}
+		if summary.HasErrors() {
+			t.Fatalf("expected no summary.Errors with on_error=warn, got %+v", summary.Errors)
+		}
+		if len(hookExec.requests) != 5 {
+			t.Fatalf("expected all 5 hooks executed under warn, got %d", len(hookExec.requests))
+		}
+		if summary.Hooks[0].Err == nil || summary.Hooks[3].Err == nil {
+			t.Fatalf("expected HookResult.Err preserved on warn hooks: %+v", summary.Hooks)
+		}
+	})
+
+	t.Run("profile hook on_error fail stops profile sequence, skips global hooks, and fails run", func(t *testing.T) {
+		plan := makePlan(t)
+		hookExec := &mockHookExecutor{
+			onHook: func(_ context.Context, req HookRequest) HookResult {
+				if req.Hook.Command == "alpha-1" {
+					return HookResult{ExitCode: 2, Err: errors.New("boom")}
+				}
+				return HookResult{}
+			},
+		}
+
+		summary, err := NewRunner().Run(ctx, plan, &mockCopier{}, RunOptions{HookExecutor: hookExec})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", err, err)
+		}
+		if len(hookExec.requests) != 2 || hookExec.requests[0].Hook.Command != "alpha-1" || hookExec.requests[1].Hook.Command != "beta-1" {
+			t.Fatalf("unexpected executed hooks: %+v", hookExec.requests)
+		}
+		// summary.Hooks order: alpha-1 (failed), alpha-2 (skipped), beta-1 (ok), global-1 (skipped), global-2 (skipped)
+		if !summary.Hooks[1].Skipped || summary.Hooks[1].SkipReason != "previous hook failed" {
+			t.Fatalf("expected alpha-2 skipped, got %+v", summary.Hooks[1])
+		}
+		if !summary.Hooks[3].Skipped || !summary.Hooks[4].Skipped {
+			t.Fatalf("expected global hooks skipped, got %+v", summary.Hooks[3:])
+		}
+		if len(summary.Errors) != 1 || summary.Errors[0].Profile != "alpha" {
+			t.Fatalf("unexpected summary.Errors: %+v", summary.Errors)
+		}
+	})
+
+	t.Run("global hook on_error fail appends profile-less OperationError and stops remaining global hooks", func(t *testing.T) {
+		plan := makePlan(t)
+		hookExec := &mockHookExecutor{
+			onHook: func(_ context.Context, req HookRequest) HookResult {
+				if req.Hook.Command == "global-1" {
+					return HookResult{ExitCode: 1, Err: errors.New("global failed")}
+				}
+				return HookResult{}
+			},
+		}
+
+		summary, err := NewRunner().Run(ctx, plan, &mockCopier{}, RunOptions{HookExecutor: hookExec})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", err, err)
+		}
+		if len(hookExec.requests) != 4 {
+			t.Fatalf("expected 4 hooks executed (alpha-1, alpha-2, beta-1, global-1), got %d", len(hookExec.requests))
+		}
+		if !summary.Hooks[4].Skipped || summary.Hooks[4].SkipReason != "previous hook failed" {
+			t.Fatalf("expected global-2 skipped, got %+v", summary.Hooks[4])
+		}
+		if len(summary.Errors) != 1 || summary.Errors[0].Profile != "" {
+			t.Fatalf("unexpected summary.Errors: %+v", summary.Errors)
+		}
+	})
+
+	t.Run("FailFast aborts immediately on profile hook failure", func(t *testing.T) {
+		plan := makePlan(t)
+		hookExec := &mockHookExecutor{
+			onHook: func(_ context.Context, req HookRequest) HookResult {
+				if req.Hook.Command == "alpha-1" {
+					return HookResult{ExitCode: 1, Err: errors.New("fast fail")}
+				}
+				return HookResult{}
+			},
+		}
+
+		summary, err := NewRunner().Run(ctx, plan, &mockCopier{}, RunOptions{
+			FailFast:     true,
+			HookExecutor: hookExec,
+		})
+		var rtErr *RuntimeError
+		if !errors.As(err, &rtErr) {
+			t.Fatalf("expected *RuntimeError, got %T (%v)", err, err)
+		}
+		if !summary.Aborted {
+			t.Fatal("expected summary.Aborted=true")
+		}
+		if len(hookExec.requests) != 1 {
+			t.Fatalf("expected FailFast to stop after alpha-1, executed %d hooks", len(hookExec.requests))
+		}
+	})
+
+	t.Run("parent context cancellation aborts hook execution", func(t *testing.T) {
+		plan := makePlan(t)
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		hookExec := &mockHookExecutor{
+			onHook: func(_ context.Context, _ HookRequest) HookResult {
+				cancel()
+				return HookResult{ExitCode: -1, Err: context.Canceled}
+			},
+		}
+
+		summary, err := NewRunner().Run(cancelCtx, plan, &mockCopier{}, RunOptions{HookExecutor: hookExec})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !summary.Aborted {
+			t.Fatal("expected summary.Aborted=true on context cancellation")
+		}
+	})
+
+	t.Run("per-hook timeout with on_error warn does not abort run", func(t *testing.T) {
+		plan := makePlan(t)
+		plan.ProfileHooks["alpha"][0].OnError = config.HookOnErrorWarn
+
+		hookExec := &mockHookExecutor{
+			onHook: func(_ context.Context, req HookRequest) HookResult {
+				if req.Hook.Command == "alpha-1" {
+					return HookResult{ExitCode: -1, Err: errors.New("hook timed out after 100ms")}
+				}
+				return HookResult{}
+			},
+		}
+
+		summary, err := NewRunner().Run(ctx, plan, &mockCopier{}, RunOptions{HookExecutor: hookExec})
+		if err != nil {
+			t.Fatalf("expected nil error when timed-out hook has on_error=warn, got %v", err)
+		}
+		if summary.Aborted || len(hookExec.requests) != 5 {
+			t.Fatalf("expected run to continue through all hooks, aborted=%v requests=%d", summary.Aborted, len(hookExec.requests))
 		}
 	})
 }

@@ -116,14 +116,19 @@ type DeleteOperation struct {
 	FromConfig  bool
 }
 
-// Plan holds the deterministic set of operations, skips, deletions, and runtime issues
+// Plan holds the deterministic set of operations, skips, deletions, hooks, and runtime issues
 // discovered for a backup run.
 type Plan struct {
-	Profiles   []string
-	Operations []Operation
-	Deletions  []DeleteOperation
-	Skipped    []SkippedEntry
-	Issues     []PlanIssue
+	ConfigPath          string
+	DefaultDestination  string
+	Profiles            []string
+	ProfileDestinations map[string]string
+	ProfileHooks        map[string][]config.ResolvedHook
+	GlobalHooks         []config.ResolvedHook
+	Operations          []Operation
+	Deletions           []DeleteOperation
+	Skipped             []SkippedEntry
+	Issues              []PlanIssue
 }
 
 // Planner expands resolved configuration profiles into concrete backup Operations,
@@ -175,7 +180,12 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 	}
 
 	plan := &Plan{
-		Profiles: targetProfiles,
+		ConfigPath:          cfg.ConfigPath,
+		DefaultDestination:  cfg.DefaultDestination,
+		Profiles:            targetProfiles,
+		ProfileDestinations: make(map[string]string, len(targetProfiles)),
+		ProfileHooks:        make(map[string][]config.ResolvedHook),
+		GlobalHooks:         slices.Clone(cfg.PostBackupHooks),
 	}
 	seenDests := make(map[string]Operation)
 	expectedLexical := make(map[string]EntryKind)
@@ -188,6 +198,10 @@ func (p *Planner) PlanWithOptions(ctx context.Context, cfg *config.ResolvedConfi
 		}
 
 		prof := cfg.Profiles[name]
+		plan.ProfileDestinations[name] = prof.Destination
+		if len(prof.PostBackupHooks) > 0 {
+			plan.ProfileHooks[name] = slices.Clone(prof.PostBackupHooks)
+		}
 		for _, src := range prof.Sources {
 			if err := ctx.Err(); err != nil {
 				return nil, err

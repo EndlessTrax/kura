@@ -4,6 +4,8 @@ package config
 import (
 	"fmt"
 	"slices"
+	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -60,11 +62,30 @@ func DefaultMacOSExcludes() []string {
 	}
 }
 
+// DefaultHookTimeout is the default maximum execution time for a post-backup hook.
+const DefaultHookTimeout = 60 * time.Second
+
+// HookOnError controls how kura handles a non-zero exit code or error from a hook.
+type HookOnError string
+
+const (
+	// HookOnErrorFail treats hook failure as a runtime error (stopping subsequent hooks in the same scope).
+	HookOnErrorFail HookOnError = "fail"
+	// HookOnErrorWarn records a warning without failing the backup run or stopping subsequent hooks.
+	HookOnErrorWarn HookOnError = "warn"
+)
+
+// IsValid reports whether m is a supported HookOnError value.
+func (m HookOnError) IsValid() bool {
+	return m == HookOnErrorFail || m == HookOnErrorWarn
+}
+
 // RawConfig represents the top-level YAML configuration document.
 type RawConfig struct {
 	Version  int                      `yaml:"version"`
 	Defaults DefaultsConfig           `yaml:"defaults"`
 	Profiles map[string]ProfileConfig `yaml:"profiles"`
+	Hooks    HooksConfig              `yaml:"hooks"`
 }
 
 // DefaultsConfig defines shared defaults inherited by profiles.
@@ -88,6 +109,161 @@ type ProfileConfig struct {
 	DeleteExtraneous   *StrictBool `yaml:"delete_extraneous"`
 	Exclude            []string    `yaml:"exclude"`
 	Sources            SourceList  `yaml:"sources"`
+	Hooks              HooksConfig `yaml:"hooks"`
+}
+
+// HooksConfig groups lifecycle shell hooks configured at the top level or per profile.
+type HooksConfig struct {
+	PostBackup HookList `yaml:"post_backup"`
+}
+
+// HookList is a slice of HookEntry values whose custom YAML unmarshaler
+// preserves null elements (such as an accidental unquoted `~`) so they are
+// explicitly rejected rather than silently skipped by yaml.v3.
+type HookList []HookEntry
+
+// UnmarshalYAML decodes a YAML sequence of HookEntry items without dropping
+// null elements.
+func (l *HookList) UnmarshalYAML(value *yaml.Node) error {
+	value = unwrapAlias(value)
+	if value.Kind == yaml.ScalarNode && value.ShortTag() == "!!null" {
+		*l = nil
+		return nil
+	}
+	if value.Kind != yaml.SequenceNode {
+		return fmt.Errorf("line %d, column %d: post_backup hooks must be a sequence", value.Line, value.Column)
+	}
+
+	entries := make(HookList, 0, len(value.Content))
+	for _, elem := range value.Content {
+		var entry HookEntry
+		if err := entry.UnmarshalYAML(elem); err != nil {
+			return err
+		}
+		entries = append(entries, entry)
+	}
+	*l = entries
+	return nil
+}
+
+// HookEntry represents a shell hook item in YAML, decoded from either a plain
+// command string or a mapping with command, workdir, timeout, and on_error fields.
+type HookEntry struct {
+	Command string      `yaml:"command"`
+	Workdir string      `yaml:"workdir"`
+	Timeout string      `yaml:"timeout"`
+	OnError HookOnError `yaml:"on_error"`
+}
+
+// UnmarshalYAML decodes a HookEntry from either a YAML command string scalar or
+// a strict mapping, rejecting unknown keys and invalid values with line/column info.
+func (h *HookEntry) UnmarshalYAML(value *yaml.Node) error {
+	value = unwrapAlias(value)
+
+	switch value.Kind {
+	case yaml.ScalarNode:
+		if value.ShortTag() != "!!str" {
+			return fmt.Errorf("line %d, column %d: hook entry must be a command string, got %s", value.Line, value.Column, value.Tag)
+		}
+		if strings.TrimSpace(value.Value) == "" {
+			return fmt.Errorf("line %d, column %d: hook command cannot be empty", value.Line, value.Column)
+		}
+		*h = HookEntry{Command: value.Value}
+		return nil
+
+	case yaml.MappingNode:
+		return h.unmarshalMapping(value)
+
+	default:
+		return fmt.Errorf("line %d, column %d: hook entry must be a command string or mapping", value.Line, value.Column)
+	}
+}
+
+func (h *HookEntry) unmarshalMapping(value *yaml.Node) error {
+	seen := make(map[string]struct{}, 4)
+	var parsed HookEntry
+
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		keyNode := unwrapAlias(value.Content[i])
+		valNode := unwrapAlias(value.Content[i+1])
+
+		if keyNode.Kind != yaml.ScalarNode || keyNode.ShortTag() != "!!str" {
+			return fmt.Errorf("line %d, column %d: hook entry key must be a string", keyNode.Line, keyNode.Column)
+		}
+		key := keyNode.Value
+		if _, exists := seen[key]; exists {
+			return fmt.Errorf("line %d, column %d: duplicate field %q in hook entry", keyNode.Line, keyNode.Column, key)
+		}
+		seen[key] = struct{}{}
+
+		switch key {
+		case "command":
+			if valNode.Kind != yaml.ScalarNode || valNode.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d, column %d: hook entry \"command\" must be a string", valNode.Line, valNode.Column)
+			}
+			if strings.TrimSpace(valNode.Value) == "" {
+				return fmt.Errorf("line %d, column %d: hook entry \"command\" cannot be empty", valNode.Line, valNode.Column)
+			}
+			parsed.Command = valNode.Value
+
+		case "workdir":
+			if valNode.Kind == yaml.ScalarNode && valNode.ShortTag() == "!!null" {
+				parsed.Workdir = ""
+				continue
+			}
+			if valNode.Kind != yaml.ScalarNode || valNode.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d, column %d: hook entry \"workdir\" must be a string", valNode.Line, valNode.Column)
+			}
+			if strings.TrimSpace(valNode.Value) == "" {
+				return fmt.Errorf("line %d, column %d: hook entry \"workdir\" cannot be empty", valNode.Line, valNode.Column)
+			}
+			parsed.Workdir = valNode.Value
+
+		case "timeout":
+			if valNode.Kind == yaml.ScalarNode && valNode.ShortTag() == "!!null" {
+				parsed.Timeout = ""
+				continue
+			}
+			if valNode.Kind != yaml.ScalarNode || valNode.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d, column %d: hook entry \"timeout\" must be a duration string", valNode.Line, valNode.Column)
+			}
+			if strings.TrimSpace(valNode.Value) == "" {
+				return fmt.Errorf("line %d, column %d: hook entry \"timeout\" cannot be empty", valNode.Line, valNode.Column)
+			}
+			d, err := time.ParseDuration(valNode.Value)
+			if err != nil {
+				return fmt.Errorf("line %d, column %d: hook entry \"timeout\" invalid duration %q: %w", valNode.Line, valNode.Column, valNode.Value, err)
+			}
+			if d <= 0 {
+				return fmt.Errorf("line %d, column %d: hook entry \"timeout\" must be positive, got %s", valNode.Line, valNode.Column, valNode.Value)
+			}
+			parsed.Timeout = valNode.Value
+
+		case "on_error":
+			if valNode.Kind == yaml.ScalarNode && valNode.ShortTag() == "!!null" {
+				parsed.OnError = ""
+				continue
+			}
+			if valNode.Kind != yaml.ScalarNode || valNode.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d, column %d: hook entry \"on_error\" must be a string", valNode.Line, valNode.Column)
+			}
+			mode := HookOnError(valNode.Value)
+			if !mode.IsValid() {
+				return fmt.Errorf("line %d, column %d: hook entry \"on_error\" must be %q or %q, got %q", valNode.Line, valNode.Column, HookOnErrorFail, HookOnErrorWarn, valNode.Value)
+			}
+			parsed.OnError = mode
+
+		default:
+			return fmt.Errorf("line %d, column %d: unknown field %q in hook entry", keyNode.Line, keyNode.Column, key)
+		}
+	}
+
+	if strings.TrimSpace(parsed.Command) == "" {
+		return fmt.Errorf("line %d, column %d: hook entry missing required field \"command\"", value.Line, value.Column)
+	}
+
+	*h = parsed
+	return nil
 }
 
 // SourceList is a slice of SourceEntry values whose custom YAML unmarshaler
@@ -235,12 +411,22 @@ func unwrapAlias(node *yaml.Node) *yaml.Node {
 	return node
 }
 
+// ResolvedHook holds a validated post-backup hook with expanded workdir and defaults.
+type ResolvedHook struct {
+	Command string
+	Workdir string
+	Timeout time.Duration
+	OnError HookOnError
+}
+
 // ResolvedConfig holds the fully validated and expanded kura configuration.
 type ResolvedConfig struct {
-	Version    int
-	ConfigPath string
-	HomeDir    string
-	Profiles   map[string]*ResolvedProfile
+	Version            int
+	ConfigPath         string
+	HomeDir            string
+	DefaultDestination string
+	Profiles           map[string]*ResolvedProfile
+	PostBackupHooks    []ResolvedHook
 }
 
 // ProfileNames returns all configured profile names in sorted order.
@@ -256,7 +442,7 @@ func (c *ResolvedConfig) ProfileNames() []string {
 	return names
 }
 
-// ResolvedProfile holds resolved settings, excludes, and sources for one profile.
+// ResolvedProfile holds resolved settings, excludes, sources, and hooks for one profile.
 type ResolvedProfile struct {
 	Name               string
 	Destination        string
@@ -267,6 +453,7 @@ type ResolvedProfile struct {
 	DeleteExtraneous   bool
 	Excludes           []string
 	Sources            []ResolvedSource
+	PostBackupHooks    []ResolvedHook
 }
 
 // ResolvedSource represents one validated source entry and its resolved target path.

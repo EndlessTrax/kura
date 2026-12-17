@@ -1163,3 +1163,67 @@ profiles:
 		}
 	})
 }
+
+func TestPlannerPopulatesHookMetadata(t *testing.T) {
+	home := t.TempDir()
+	zshrc := filepath.Join(home, ".zshrc")
+	gitconfig := filepath.Join(home, ".gitconfig")
+	for _, p := range []string{zshrc, gitconfig} {
+		if err := os.WriteFile(p, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", p, err)
+		}
+	}
+
+	cfg := loadTestConfig(t, home, `
+version: 1
+defaults:
+  destination: "~/Backups/default"
+hooks:
+  post_backup:
+    - "echo global"
+profiles:
+  alpha:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - "echo alpha"
+  beta:
+    destination: "~/Backups/beta"
+    sources: ["~/.gitconfig"]
+    hooks:
+      post_backup:
+        - command: "echo beta"
+          on_error: warn
+`)
+
+	planAll, err := NewPlanner().Plan(context.Background(), cfg, nil)
+	if err != nil {
+		t.Fatalf("Plan(all): %v", err)
+	}
+	if planAll.ConfigPath != "test-config.yaml" {
+		t.Fatalf("ConfigPath = %q, want test-config.yaml", planAll.ConfigPath)
+	}
+	if planAll.DefaultDestination != filepath.Join(home, "Backups", "default") {
+		t.Fatalf("DefaultDestination = %q", planAll.DefaultDestination)
+	}
+	if len(planAll.GlobalHooks) != 1 || planAll.GlobalHooks[0].Command != "echo global" {
+		t.Fatalf("unexpected GlobalHooks: %+v", planAll.GlobalHooks)
+	}
+	if len(planAll.ProfileHooks["alpha"]) != 1 || len(planAll.ProfileHooks["beta"]) != 1 {
+		t.Fatalf("unexpected ProfileHooks: %+v", planAll.ProfileHooks)
+	}
+	if planAll.ProfileDestinations["beta"] != filepath.Join(home, "Backups", "beta") {
+		t.Fatalf("ProfileDestinations[beta] = %q", planAll.ProfileDestinations["beta"])
+	}
+
+	planBeta, err := NewPlanner().PlanWithOptions(context.Background(), cfg, PlanOptions{Profiles: []string{"beta"}})
+	if err != nil {
+		t.Fatalf("PlanWithOptions(beta): %v", err)
+	}
+	if _, hasAlpha := planBeta.ProfileHooks["alpha"]; hasAlpha {
+		t.Fatalf("expected untargeted profile alpha hooks to be omitted: %+v", planBeta.ProfileHooks)
+	}
+	if len(planBeta.ProfileHooks["beta"]) != 1 || len(planBeta.GlobalHooks) != 1 {
+		t.Fatalf("expected beta profile hook and global hook, got profile=%+v global=%+v", planBeta.ProfileHooks, planBeta.GlobalHooks)
+	}
+}

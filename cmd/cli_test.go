@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -500,4 +501,192 @@ profiles:
 	if _, err := os.Stat(bakKeep); err != nil {
 		t.Fatalf("expected %q kept, err=%v", bakKeep, err)
 	}
+}
+
+func TestCLIBackupHooks(t *testing.T) {
+	home := t.TempDir()
+	srcFile := filepath.Join(home, ".zshrc")
+	if err := os.WriteFile(srcFile, []byte("export PATH=$PATH\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile src: %v", err)
+	}
+
+	destDir := filepath.Join(home, "Backups")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll destDir: %v", err)
+	}
+
+	initGitCmd := exec.Command("git", "init", destDir)
+	if out, err := initGitCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init %q: %v (%s)", destDir, err, out)
+	}
+
+	cfgPath := filepath.Join(home, "kura.yaml")
+	writeCfg := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("WriteFile cfg: %v", err)
+		}
+	}
+
+	t.Run("end-to-end git hook, --dry-run, --no-hooks, and --json stdout purity", func(t *testing.T) {
+		markerPath := filepath.Join(home, "hook.ran")
+		gitHook := `git -c user.name=Kura -c user.email=kura@example.com add -A && git -c user.name=Kura -c user.email=kura@example.com commit --no-gpg-sign -m "backup" && echo "noisy stdout from hook" && echo "noisy stderr from hook" >&2`
+
+		writeCfg(`
+version: 1
+defaults:
+  destination: "~/Backups"
+hooks:
+  post_backup:
+    - "touch ` + markerPath + ` && echo global-stdout"
+profiles:
+  shell:
+    sources:
+      - "~/.zshrc"
+    hooks:
+      post_backup:
+        - '` + gitHook + `'
+`)
+
+		// 1. --dry-run emits [dry-run hook] lines without executing hooks.
+		code, stdout, stderr := runCLI(t, home, "-c", cfgPath, "backup", "--dry-run")
+		if code != ExitSuccess || stderr != "" {
+			t.Fatalf("dry-run code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "[dry-run hook] (profile:shell)") || !strings.Contains(stdout, "[dry-run hook] (global)") {
+			t.Fatalf("expected [dry-run hook] lines, got:\n%s", stdout)
+		}
+		if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dry-run must not execute hooks, marker stat=%v", err)
+		}
+
+		// 2. --no-hooks performs backup without running hooks.
+		code, stdout, stderr = runCLI(t, home, "-c", cfgPath, "backup", "--no-hooks")
+		if code != ExitSuccess || stderr != "" {
+			t.Fatalf("--no-hooks code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		if _, err := os.Stat(filepath.Join(destDir, ".zshrc")); err != nil {
+			t.Fatalf("expected backed up .zshrc: %v", err)
+		}
+		if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("--no-hooks must not execute hooks, marker stat=%v", err)
+		}
+
+		// 3. Real backup with --json runs hooks, creates git commit, and keeps stdout valid single JSON.
+		code, stdout, stderr = runCLI(t, home, "-c", cfgPath, "--json", "backup")
+		if code != ExitSuccess || stderr != "" {
+			t.Fatalf("json backup code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("expected global hook marker %q: %v", markerPath, err)
+		}
+
+		revCmd := exec.Command("git", "-C", destDir, "rev-parse", "--verify", "HEAD")
+		if out, err := revCmd.CombinedOutput(); err != nil {
+			t.Fatalf("expected git commit created by post_backup hook: %v (%s)", err, out)
+		}
+
+		parsed := decodeSingleJSON(t, stdout)
+		hooks, ok := parsed["hooks"].([]any)
+		if !ok || len(hooks) != 2 {
+			t.Fatalf("expected 2 hooks in JSON output, got %v", parsed)
+		}
+		h0, ok := hooks[0].(map[string]any)
+		if !ok {
+			t.Fatalf("hook[0] unexpected type: %T", hooks[0])
+		}
+		h0Stdout, _ := h0["stdout"].(string)
+		if h0["status"] != "ok" || !strings.Contains(h0Stdout, "noisy stdout from hook") {
+			t.Fatalf("unexpected profile hook JSON: %v", h0)
+		}
+		h1, ok := hooks[1].(map[string]any)
+		if !ok {
+			t.Fatalf("hook[1] unexpected type: %T", hooks[1])
+		}
+		h1Stdout, _ := h1["stdout"].(string)
+		if h1["status"] != "ok" || h1["scope"] != "global" || !strings.Contains(h1Stdout, "global-stdout") {
+			t.Fatalf("unexpected global hook JSON: %v", h1)
+		}
+	})
+
+	t.Run("hook exit codes for warn, fail, and invalid defaults.hooks", func(t *testing.T) {
+		// on_error: warn exits 0.
+		writeCfg(`
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - command: "echo warn-out; exit 1"
+          on_error: warn
+`)
+		code, _, stderr := runCLI(t, home, "-c", cfgPath, "backup")
+		if code != ExitSuccess {
+			t.Fatalf("warn hook exit=%d, want 0 (stderr=%q)", code, stderr)
+		}
+		if !strings.Contains(stderr, "warning (profile:shell)") {
+			t.Fatalf("expected warning on stderr, got %q", stderr)
+		}
+
+		// on_error: fail profile hook exits 1.
+		writeCfg(`
+version: 1
+defaults:
+  destination: "~/Backups"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+    hooks:
+      post_backup:
+        - command: "exit 3"
+          on_error: fail
+`)
+		code, _, stderr = runCLI(t, home, "-c", cfgPath, "backup")
+		if code != ExitRuntime {
+			t.Fatalf("fail profile hook exit=%d, want 1 (stderr=%q)", code, stderr)
+		}
+
+		// on_error: fail global hook exits 1 and reports failure in total.
+		writeCfg(`
+version: 1
+defaults:
+  destination: "~/Backups"
+hooks:
+  post_backup:
+    - "exit 4"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+`)
+		code, stdout, stderr := runCLI(t, home, "-c", cfgPath, "backup")
+		if code != ExitRuntime {
+			t.Fatalf("fail global hook exit=%d, want 1 (stdout=%q stderr=%q)", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "total (failed):") || !strings.Contains(stdout, "errors=1") {
+			t.Fatalf("expected total (failed) and errors=1 in stdout, got %q", stdout)
+		}
+		if !strings.Contains(stderr, "error (global):") {
+			t.Fatalf("expected error (global) on stderr, got %q", stderr)
+		}
+
+		// defaults.hooks exits 2.
+		writeCfg(`
+version: 1
+defaults:
+  destination: "~/Backups"
+  hooks:
+    post_backup:
+      - "echo bad"
+profiles:
+  shell:
+    sources: ["~/.zshrc"]
+`)
+		code, _, stderr = runCLI(t, home, "-c", cfgPath, "backup")
+		if code != ExitUsage {
+			t.Fatalf("defaults.hooks exit=%d, want 2 (stderr=%q)", code, stderr)
+		}
+	})
 }

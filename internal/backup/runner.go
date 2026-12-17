@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/EndlessTrax/kura/internal/config"
 	"github.com/EndlessTrax/kura/internal/fsutil"
 	"github.com/EndlessTrax/kura/internal/macos"
 )
@@ -43,8 +44,10 @@ func (e *RuntimeError) Unwrap() error {
 
 // RunOptions configures how Runner executes a backup Plan.
 type RunOptions struct {
-	DryRun   bool
-	FailFast bool
+	DryRun       bool
+	FailFast     bool
+	NoHooks      bool
+	HookExecutor HookExecutor
 }
 
 // OperationResult records the outcome of a single planned Operation.
@@ -85,13 +88,14 @@ type ProfileSummary struct {
 	Errors         int
 }
 
-// Summary holds complete execution metrics, per-profile breakdowns, skips, and errors.
+// Summary holds complete execution metrics, per-profile breakdowns, hooks, skips, and errors.
 type Summary struct {
 	DryRun        bool
 	Aborted       bool
 	Profiles      []ProfileSummary
 	Results       []OperationResult
 	DeleteResults []DeleteResult
+	Hooks         []HookResult
 	Skipped       []SkippedEntry
 	Errors        []OperationError
 }
@@ -278,6 +282,11 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 		}
 	}
 
+	if hookErr := r.runHooks(ctx, plan, stats, summary, opts); hookErr != nil {
+		summary.Profiles = stats.finalize()
+		return summary, hookErr
+	}
+
 	summary.Profiles = stats.finalize()
 	if summary.HasErrors() {
 		return summary, &RuntimeError{
@@ -287,6 +296,197 @@ func (r *Runner) Run(ctx context.Context, plan *Plan, copier fsutil.Copier, opts
 	}
 
 	return summary, nil
+}
+
+func (r *Runner) runHooks(
+	ctx context.Context,
+	plan *Plan,
+	stats *profileAccumulator,
+	summary *Summary,
+	opts RunOptions,
+) error {
+	if opts.NoHooks {
+		return nil
+	}
+
+	sortedProfiles := slices.Clone(plan.Profiles)
+	slices.Sort(sortedProfiles)
+
+	if opts.DryRun {
+		for _, name := range sortedProfiles {
+			for _, h := range plan.ProfileHooks[name] {
+				summary.Hooks = append(summary.Hooks, HookResult{
+					Scope:   HookScopeProfile,
+					Profile: name,
+					Command: h.Command,
+					Workdir: h.Workdir,
+					OnError: effectiveHookOnError(h.OnError),
+					DryRun:  true,
+				})
+			}
+		}
+		for _, h := range plan.GlobalHooks {
+			summary.Hooks = append(summary.Hooks, HookResult{
+				Scope:   HookScopeGlobal,
+				Command: h.Command,
+				Workdir: h.Workdir,
+				OnError: effectiveHookOnError(h.OnError),
+				DryRun:  true,
+			})
+		}
+		return nil
+	}
+
+	hookExec := opts.HookExecutor
+	if hookExec == nil {
+		hookExec = NewShellHookExecutor()
+	}
+
+	for _, name := range sortedProfiles {
+		hooks := plan.ProfileHooks[name]
+		if len(hooks) == 0 {
+			continue
+		}
+
+		ps := stats.ensure(name)
+		if ps.Errors > 0 {
+			for _, h := range hooks {
+				summary.Hooks = append(summary.Hooks, skippedHookResult(HookScopeProfile, name, h, "profile had backup errors"))
+			}
+			continue
+		}
+
+		var dest string
+		if plan.ProfileDestinations != nil {
+			dest = plan.ProfileDestinations[name]
+		}
+		env := buildHookEnv(plan.ConfigPath, sortedProfiles, name, dest, ps.Copied, ps.Deleted, ps.Errors)
+		if err := r.runHookSequence(ctx, hookExec, HookScopeProfile, name, hooks, env, ps, opts.FailFast, summary); err != nil {
+			return err
+		}
+	}
+
+	if len(plan.GlobalHooks) == 0 {
+		return nil
+	}
+
+	if summary.HasErrors() || summary.Aborted {
+		reason := "backup run had errors"
+		if summary.Aborted {
+			reason = "backup run aborted"
+		}
+		for _, h := range plan.GlobalHooks {
+			summary.Hooks = append(summary.Hooks, skippedHookResult(HookScopeGlobal, "", h, reason))
+		}
+		return nil
+	}
+
+	var totalCopied, totalDeleted int
+	for _, ps := range stats.byKey {
+		totalCopied += ps.Copied
+		totalDeleted += ps.Deleted
+	}
+	globalEnv := buildHookEnv(plan.ConfigPath, sortedProfiles, "", plan.DefaultDestination, totalCopied, totalDeleted, len(summary.Errors))
+	return r.runHookSequence(ctx, hookExec, HookScopeGlobal, "", plan.GlobalHooks, globalEnv, nil, opts.FailFast, summary)
+}
+
+func (r *Runner) runHookSequence(
+	ctx context.Context,
+	hookExec HookExecutor,
+	scope HookScope,
+	profile string,
+	hooks []config.ResolvedHook,
+	env []string,
+	ps *ProfileSummary,
+	failFast bool,
+	summary *Summary,
+) error {
+	for idx, h := range hooks {
+		if err := ctx.Err(); err != nil {
+			summary.Aborted = true
+			return err
+		}
+
+		onError := effectiveHookOnError(h.OnError)
+		reqHook := h
+		reqHook.OnError = onError
+		req := HookRequest{
+			Scope:   scope,
+			Profile: profile,
+			Hook:    reqHook,
+			Env:     env,
+		}
+
+		res := normalizeHookResult(hookExec.RunHook(ctx, req), req)
+		summary.Hooks = append(summary.Hooks, res)
+
+		if err := ctx.Err(); err != nil {
+			summary.Aborted = true
+			return err
+		}
+
+		if res.Err != nil && onError != config.HookOnErrorWarn {
+			if ps != nil {
+				ps.Errors++
+			}
+			hookErr := fmt.Errorf("post-backup hook %q: %w", h.Command, res.Err)
+			summary.Errors = append(summary.Errors, OperationError{
+				Profile:  profile,
+				DestPath: h.Workdir,
+				Err:      hookErr,
+			})
+			if failFast {
+				summary.Aborted = true
+				return &RuntimeError{
+					Count: len(summary.Errors),
+					Err:   hookErr,
+				}
+			}
+			for _, rem := range hooks[idx+1:] {
+				summary.Hooks = append(summary.Hooks, skippedHookResult(scope, profile, rem, "previous hook failed"))
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func effectiveHookOnError(mode config.HookOnError) config.HookOnError {
+	if mode == "" {
+		return config.HookOnErrorFail
+	}
+	return mode
+}
+
+func skippedHookResult(scope HookScope, profile string, h config.ResolvedHook, reason string) HookResult {
+	return HookResult{
+		Scope:      scope,
+		Profile:    profile,
+		Command:    h.Command,
+		Workdir:    h.Workdir,
+		OnError:    effectiveHookOnError(h.OnError),
+		Skipped:    true,
+		SkipReason: reason,
+	}
+}
+
+func normalizeHookResult(res HookResult, req HookRequest) HookResult {
+	if res.Scope == "" {
+		res.Scope = req.Scope
+	}
+	if res.Profile == "" {
+		res.Profile = req.Profile
+	}
+	if res.Command == "" {
+		res.Command = req.Hook.Command
+	}
+	if res.Workdir == "" {
+		res.Workdir = req.Hook.Workdir
+	}
+	if res.OnError == "" {
+		res.OnError = req.Hook.OnError
+	}
+	return res
 }
 
 func overlapsFailedSubtree(del DeleteOperation, failedPhysical, failedRaw []string) bool {

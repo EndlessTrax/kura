@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/EndlessTrax/kura/internal/backup"
 	"github.com/EndlessTrax/kura/internal/config"
@@ -169,6 +171,23 @@ type jsonDeleteResult struct {
 	Error    string `json:"error,omitempty"`
 }
 
+type jsonHookResult struct {
+	Scope      string `json:"scope"`
+	Profile    string `json:"profile,omitempty"`
+	Command    string `json:"command"`
+	Workdir    string `json:"workdir"`
+	OnError    string `json:"on_error"`
+	Status     string `json:"status"`
+	DryRun     bool   `json:"dry_run,omitempty"`
+	Skipped    bool   `json:"skipped,omitempty"`
+	SkipReason string `json:"skip_reason,omitempty"`
+	ExitCode   int    `json:"exit_code,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	Stdout     string `json:"stdout,omitempty"`
+	Stderr     string `json:"stderr,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
 type jsonSkippedEntry struct {
 	Profile    string `json:"profile"`
 	SourcePath string `json:"source_path,omitempty"`
@@ -178,7 +197,7 @@ type jsonSkippedEntry struct {
 }
 
 type jsonOperationError struct {
-	Profile    string `json:"profile"`
+	Profile    string `json:"profile,omitempty"`
 	SourcePath string `json:"source_path,omitempty"`
 	DestPath   string `json:"dest_path,omitempty"`
 	Error      string `json:"error"`
@@ -191,6 +210,7 @@ type jsonBackupSummary struct {
 	Totals    jsonBackupTotals      `json:"totals"`
 	Results   []jsonOperationResult `json:"results,omitempty"`
 	Deletions []jsonDeleteResult    `json:"deletions,omitempty"`
+	Hooks     []jsonHookResult      `json:"hooks,omitempty"`
 	Skipped   []jsonSkippedEntry    `json:"skipped,omitempty"`
 	Errors    []jsonOperationError  `json:"errors,omitempty"`
 }
@@ -225,6 +245,11 @@ func (r *Reporter) printBackupSummaryJSON(summary *backup.Summary) error {
 		payload.Totals.Skipped += ps.Skipped
 		payload.Totals.Errors += ps.Errors
 	}
+	for _, opErr := range summary.Errors {
+		if opErr.Profile == "" {
+			payload.Totals.Errors++
+		}
+	}
 
 	if summary.DryRun || r.opts.Verbose {
 		payload.Results = make([]jsonOperationResult, 0, len(summary.Results))
@@ -257,6 +282,35 @@ func (r *Reporter) printBackupSummaryJSON(summary *backup.Summary) error {
 				}
 				payload.Deletions = append(payload.Deletions, item)
 			}
+		}
+	}
+
+	if len(summary.Hooks) > 0 {
+		payload.Hooks = make([]jsonHookResult, 0, len(summary.Hooks))
+		for _, h := range summary.Hooks {
+			onError := h.OnError
+			if onError == "" {
+				onError = config.HookOnErrorFail
+			}
+			item := jsonHookResult{
+				Scope:      string(h.Scope),
+				Profile:    h.Profile,
+				Command:    h.Command,
+				Workdir:    h.Workdir,
+				OnError:    string(onError),
+				Status:     hookStatus(h),
+				DryRun:     h.DryRun,
+				Skipped:    h.Skipped,
+				SkipReason: h.SkipReason,
+				ExitCode:   h.ExitCode,
+				DurationMs: h.Duration.Milliseconds(),
+				Stdout:     h.Stdout,
+				Stderr:     h.Stderr,
+			}
+			if h.Err != nil {
+				item.Error = h.Err.Error()
+			}
+			payload.Hooks = append(payload.Hooks, item)
 		}
 	}
 
@@ -327,6 +381,10 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 		}
 	}
 
+	if err := r.printHookResultsHuman(summary.Hooks); err != nil {
+		return err
+	}
+
 	if !r.opts.Quiet {
 		var totals backup.ProfileSummary
 		for _, ps := range summary.Profiles {
@@ -345,6 +403,11 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 				return err
 			}
 		}
+		for _, opErr := range summary.Errors {
+			if opErr.Profile == "" {
+				totals.Errors++
+			}
+		}
 
 		if err := r.printTotalSummaryLine(summary.DryRun, summary.Aborted, totals); err != nil {
 			return err
@@ -353,15 +416,124 @@ func (r *Reporter) printBackupSummaryHuman(summary *backup.Summary) error {
 
 	for _, opErr := range summary.Errors {
 		prefix := colorize("error", ansiRed, r.errColor)
+		scope := opErr.Profile
+		if scope == "" {
+			scope = "global"
+		}
 		target := opErr.SourcePath
 		if target == "" {
 			target = opErr.DestPath
 		}
-		if _, err := fmt.Fprintf(r.errOut, "%s (%s): %s: %v\n", prefix, opErr.Profile, target, opErr.Err); err != nil {
+		if _, err := fmt.Fprintf(r.errOut, "%s (%s): %s: %v\n", prefix, scope, target, opErr.Err); err != nil {
 			return err
 		}
 	}
 
+	return nil
+}
+
+func (r *Reporter) printHookResultsHuman(hooks []backup.HookResult) error {
+	for _, h := range hooks {
+		scope := hookScopeLabel(h)
+		switch {
+		case h.DryRun:
+			if !r.opts.Quiet {
+				if _, err := fmt.Fprintf(r.out, "  [dry-run hook] (%s) %s (in %s)\n", scope, h.Command, h.Workdir); err != nil {
+					return err
+				}
+			}
+
+		case h.Skipped:
+			if !r.opts.Quiet {
+				if h.SkipReason != "" {
+					if _, err := fmt.Fprintf(r.out, "  [hook:skipped] (%s) %s (%s)\n", scope, h.Command, h.SkipReason); err != nil {
+						return err
+					}
+				} else if _, err := fmt.Fprintf(r.out, "  [hook:skipped] (%s) %s\n", scope, h.Command); err != nil {
+					return err
+				}
+			}
+
+		case h.Err == nil:
+			if !r.opts.Quiet {
+				if h.Duration > 0 {
+					if _, err := fmt.Fprintf(r.out, "  [hook:ok] (%s) %s (%s)\n", scope, h.Command, h.Duration.Round(time.Millisecond)); err != nil {
+						return err
+					}
+				} else if _, err := fmt.Fprintf(r.out, "  [hook:ok] (%s) %s\n", scope, h.Command); err != nil {
+					return err
+				}
+				if r.opts.Verbose {
+					if err := writeHookOutput(r.out, "stdout", h.Stdout); err != nil {
+						return err
+					}
+					if err := writeHookOutput(r.out, "stderr", h.Stderr); err != nil {
+						return err
+					}
+				}
+			}
+
+		case h.OnError == config.HookOnErrorWarn:
+			warnTag := colorize("warning", ansiYellow, r.errColor)
+			if _, err := fmt.Fprintf(r.errOut, "%s (%s): post-backup hook %q: %v\n", warnTag, scope, h.Command, h.Err); err != nil {
+				return err
+			}
+			if err := writeHookOutput(r.errOut, "stdout", h.Stdout); err != nil {
+				return err
+			}
+			if err := writeHookOutput(r.errOut, "stderr", h.Stderr); err != nil {
+				return err
+			}
+
+		default:
+			if !r.opts.Quiet {
+				if _, err := fmt.Fprintf(r.out, "  [hook:failed] (%s) %s\n", scope, h.Command); err != nil {
+					return err
+				}
+			}
+			if err := writeHookOutput(r.errOut, "stdout", h.Stdout); err != nil {
+				return err
+			}
+			if err := writeHookOutput(r.errOut, "stderr", h.Stderr); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func hookScopeLabel(h backup.HookResult) string {
+	if h.Scope == backup.HookScopeProfile {
+		return "profile:" + h.Profile
+	}
+	return "global"
+}
+
+func hookStatus(h backup.HookResult) string {
+	switch {
+	case h.DryRun:
+		return "dry_run"
+	case h.Skipped:
+		return "skipped"
+	case h.Err == nil:
+		return "ok"
+	case h.OnError == config.HookOnErrorWarn:
+		return "warn"
+	default:
+		return "failed"
+	}
+}
+
+func writeHookOutput(w io.Writer, stream, content string) error {
+	trimmed := strings.TrimRight(content, "\r\n")
+	if trimmed == "" {
+		return nil
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		if _, err := fmt.Fprintf(w, "    %s: %s\n", stream, line); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

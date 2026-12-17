@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/EndlessTrax/kura/internal/macos"
 	"github.com/bmatcuk/doublestar/v4"
@@ -121,11 +122,22 @@ func LoadFromReader(r io.Reader, opts LoadOptions) (*ResolvedConfig, error) {
 		resolvedProfiles[name] = resolvedProf
 	}
 
+	globalDefaultWorkdir := defs.destination
+	if globalDefaultWorkdir == "" {
+		globalDefaultWorkdir = home
+	}
+	globalHooks, err := resolveHooks("hooks.post_backup", raw.Hooks.PostBackup, globalDefaultWorkdir, home)
+	if err != nil {
+		return nil, wrapErr(err)
+	}
+
 	return &ResolvedConfig{
-		Version:    raw.Version,
-		ConfigPath: opts.ConfigPath,
-		HomeDir:    home,
-		Profiles:   resolvedProfiles,
+		Version:            raw.Version,
+		ConfigPath:         opts.ConfigPath,
+		HomeDir:            home,
+		DefaultDestination: defs.destination,
+		Profiles:           resolvedProfiles,
+		PostBackupHooks:    globalHooks,
 	}, nil
 }
 
@@ -306,6 +318,16 @@ func resolveProfile(
 		resolvedSources = append(resolvedSources, resolved)
 	}
 
+	profileHooks, err := resolveHooks(
+		fmt.Sprintf("profiles.%s.hooks.post_backup", name),
+		p.Hooks.PostBackup,
+		destRoot,
+		home,
+	)
+	if err != nil {
+		return nil, err
+	}
+
 	return &ResolvedProfile{
 		Name:               name,
 		Destination:        destRoot,
@@ -316,6 +338,7 @@ func resolveProfile(
 		DeleteExtraneous:   deleteExtraneous,
 		Excludes:           profileExcludes,
 		Sources:            resolvedSources,
+		PostBackupHooks:    profileHooks,
 	}, nil
 }
 
@@ -391,6 +414,57 @@ func resolveSourceEntries(scope string, entries SourceList, home string, fromDef
 			excludes:         slices.Clone(entry.Exclude),
 			deleteExtraneous: deleteExtraneous,
 			fromDefaults:     fromDefaults,
+		})
+	}
+
+	return out, nil
+}
+
+func resolveHooks(fieldPrefix string, entries HookList, defaultWorkdir, home string) ([]ResolvedHook, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
+	out := make([]ResolvedHook, 0, len(entries))
+	for idx, entry := range entries {
+		if strings.TrimSpace(entry.Command) == "" {
+			return nil, fmt.Errorf("%s[%d]: command cannot be empty", fieldPrefix, idx)
+		}
+
+		workdir := defaultWorkdir
+		if entry.Workdir != "" {
+			expanded, err := macos.ExpandPath(entry.Workdir, home)
+			if err != nil {
+				return nil, fmt.Errorf("%s[%d].workdir: %w", fieldPrefix, idx, err)
+			}
+			workdir = expanded
+		}
+
+		timeout := DefaultHookTimeout
+		if entry.Timeout != "" {
+			d, err := time.ParseDuration(entry.Timeout)
+			if err != nil {
+				return nil, fmt.Errorf("%s[%d].timeout: invalid duration %q: %w", fieldPrefix, idx, entry.Timeout, err)
+			}
+			if d <= 0 {
+				return nil, fmt.Errorf("%s[%d].timeout: must be positive, got %s", fieldPrefix, idx, entry.Timeout)
+			}
+			timeout = d
+		}
+
+		onError := HookOnErrorFail
+		if entry.OnError != "" {
+			if !entry.OnError.IsValid() {
+				return nil, fmt.Errorf("%s[%d].on_error: invalid mode %q (expected %q or %q)", fieldPrefix, idx, entry.OnError, HookOnErrorFail, HookOnErrorWarn)
+			}
+			onError = entry.OnError
+		}
+
+		out = append(out, ResolvedHook{
+			Command: entry.Command,
+			Workdir: workdir,
+			Timeout: timeout,
+			OnError: onError,
 		})
 	}
 

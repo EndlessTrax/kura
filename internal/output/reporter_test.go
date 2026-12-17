@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EndlessTrax/kura/internal/backup"
 	"github.com/EndlessTrax/kura/internal/config"
@@ -433,6 +434,210 @@ func TestPrintListValidationInitVersionAndError(t *testing.T) {
 		parsed := mustUnmarshalJSON(t, out.String())
 		if parsed["exit_code"] != float64(2) || parsed["error"] != "bad yaml" {
 			t.Fatalf("unexpected JSON: %v", parsed)
+		}
+	})
+}
+
+func TestPrintBackupSummaryHooks(t *testing.T) {
+	t.Run("human dry-run prints profile and global dry-run hooks", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		summary := &backup.Summary{
+			DryRun:   true,
+			Profiles: []backup.ProfileSummary{{Profile: "shell", Planned: 1}},
+			Hooks: []backup.HookResult{
+				{
+					Scope:   backup.HookScopeProfile,
+					Profile: "shell",
+					Command: "git status",
+					Workdir: "/bak/shell",
+					OnError: config.HookOnErrorFail,
+					DryRun:  true,
+				},
+				{
+					Scope:   backup.HookScopeGlobal,
+					Command: "echo done",
+					Workdir: "/bak",
+					OnError: config.HookOnErrorWarn,
+					DryRun:  true,
+				},
+			},
+		}
+
+		if err := NewReporter(&out, &errOut, Options{}).PrintBackupSummary(summary); err != nil {
+			t.Fatalf("PrintBackupSummary: %v", err)
+		}
+		if !strings.Contains(out.String(), "[dry-run hook] (profile:shell) git status (in /bak/shell)") {
+			t.Fatalf("missing profile dry-run hook in %q", out.String())
+		}
+		if !strings.Contains(out.String(), "[dry-run hook] (global) echo done (in /bak)") {
+			t.Fatalf("missing global dry-run hook in %q", out.String())
+		}
+		if errOut.Len() != 0 {
+			t.Fatalf("expected empty stderr, got %q", errOut.String())
+		}
+	})
+
+	t.Run("human verbose, warn, quiet, and global failure totals", func(t *testing.T) {
+		summary := &backup.Summary{
+			Profiles: []backup.ProfileSummary{{Profile: "shell", Copied: 1, Cloned: 1}},
+			Hooks: []backup.HookResult{
+				{
+					Scope:    backup.HookScopeProfile,
+					Profile:  "shell",
+					Command:  "echo ok",
+					Workdir:  "/bak/shell",
+					OnError:  config.HookOnErrorFail,
+					Duration: 15 * time.Millisecond,
+					Stdout:   "hook-out\n",
+					Stderr:   "hook-err\n",
+				},
+				{
+					Scope:   backup.HookScopeProfile,
+					Profile: "shell",
+					Command: "warn-cmd",
+					Workdir: "/bak/shell",
+					OnError: config.HookOnErrorWarn,
+					Stdout:  "warn-out\n",
+					Stderr:  "warn-err\n",
+					Err:     errors.New("hook exited with status 1"),
+				},
+				{
+					Scope:    backup.HookScopeGlobal,
+					Command:  "fail-cmd",
+					Workdir:  "/bak",
+					OnError:  config.HookOnErrorFail,
+					ExitCode: 2,
+					Stdout:   "fail-out\n",
+					Stderr:   "fail-err\n",
+					Err:      errors.New("hook exited with status 2"),
+				},
+				{
+					Scope:      backup.HookScopeGlobal,
+					Command:    "skipped-cmd",
+					Workdir:    "/bak",
+					OnError:    config.HookOnErrorFail,
+					Skipped:    true,
+					SkipReason: "previous hook failed",
+				},
+			},
+			Errors: []backup.OperationError{
+				{Profile: "", DestPath: "/bak", Err: errors.New(`post-backup hook "fail-cmd": hook exited with status 2`)},
+			},
+		}
+
+		var out, errOut bytes.Buffer
+		if err := NewReporter(&out, &errOut, Options{Verbose: true}).PrintBackupSummary(summary); err != nil {
+			t.Fatalf("PrintBackupSummary verbose: %v", err)
+		}
+		for _, want := range []string{
+			"[hook:ok] (profile:shell) echo ok",
+			"stdout: hook-out",
+			"stderr: hook-err",
+			"[hook:failed] (global) fail-cmd",
+			"[hook:skipped] (global) skipped-cmd (previous hook failed)",
+			"total (failed): copied=1",
+			"errors=1",
+		} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("stdout missing %q in:\n%s", want, out.String())
+			}
+		}
+		for _, wantErr := range []string{
+			`warning (profile:shell): post-backup hook "warn-cmd": hook exited with status 1`,
+			"stdout: warn-out",
+			"stderr: warn-err",
+			"stdout: fail-out",
+			"stderr: fail-err",
+			"error (global): /bak: post-backup hook",
+		} {
+			if !strings.Contains(errOut.String(), wantErr) {
+				t.Fatalf("stderr missing %q in:\n%s", wantErr, errOut.String())
+			}
+		}
+
+		// Quiet mode suppresses stdout hook lines but keeps warn/fail output on stderr.
+		out.Reset()
+		errOut.Reset()
+		if err := NewReporter(&out, &errOut, Options{Quiet: true}).PrintBackupSummary(summary); err != nil {
+			t.Fatalf("PrintBackupSummary quiet: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected empty stdout in quiet mode, got %q", out.String())
+		}
+		if !strings.Contains(errOut.String(), "warning (profile:shell)") || !strings.Contains(errOut.String(), "error (global)") {
+			t.Fatalf("quiet stderr missing warning/error: %q", errOut.String())
+		}
+	})
+
+	t.Run("JSON serializes hooks and omits hooks when empty", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		noHooks := &backup.Summary{
+			Profiles: []backup.ProfileSummary{{Profile: "shell", Copied: 1, Cloned: 1}},
+		}
+		if err := NewReporter(&out, &errOut, Options{JSON: true}).PrintBackupSummary(noHooks); err != nil {
+			t.Fatalf("PrintBackupSummary JSON (no hooks): %v", err)
+		}
+		parsedNoHooks := mustUnmarshalJSON(t, out.String())
+		if _, exists := parsedNoHooks["hooks"]; exists {
+			t.Fatalf("expected hooks omitted when empty, got %v", parsedNoHooks)
+		}
+
+		out.Reset()
+		errOut.Reset()
+		withHooks := &backup.Summary{
+			Profiles: []backup.ProfileSummary{{Profile: "shell", Copied: 1, Cloned: 1}},
+			Hooks: []backup.HookResult{
+				{
+					Scope:    backup.HookScopeProfile,
+					Profile:  "shell",
+					Command:  "git add -A",
+					Workdir:  "/bak/shell",
+					OnError:  config.HookOnErrorFail,
+					Duration: 25 * time.Millisecond,
+					Stdout:   "ok\n",
+				},
+				{
+					Scope:    backup.HookScopeGlobal,
+					Command:  "notify",
+					Workdir:  "/bak",
+					OnError:  config.HookOnErrorFail,
+					ExitCode: 3,
+					Stderr:   "bad\n",
+					Err:      errors.New("hook exited with status 3"),
+				},
+			},
+			Errors: []backup.OperationError{
+				{Profile: "", DestPath: "/bak", Err: errors.New(`post-backup hook "notify": hook exited with status 3`)},
+			},
+		}
+		if err := NewReporter(&out, &errOut, Options{JSON: true}).PrintBackupSummary(withHooks); err != nil {
+			t.Fatalf("PrintBackupSummary JSON (with hooks): %v", err)
+		}
+		parsed := mustUnmarshalJSON(t, out.String())
+		totals, ok := parsed["totals"].(map[string]any)
+		if !ok || totals["errors"] != float64(1) {
+			t.Fatalf("totals.errors = %v, want 1", parsed["totals"])
+		}
+		hooks, ok := parsed["hooks"].([]any)
+		if !ok || len(hooks) != 2 {
+			t.Fatalf("unexpected hooks JSON: %v", parsed["hooks"])
+		}
+		h0, ok := hooks[0].(map[string]any)
+		if !ok {
+			t.Fatalf("hook[0] unexpected type: %T", hooks[0])
+		}
+		h1, ok := hooks[1].(map[string]any)
+		if !ok {
+			t.Fatalf("hook[1] unexpected type: %T", hooks[1])
+		}
+		if h0["status"] != "ok" || h0["scope"] != "profile" || h0["profile"] != "shell" || h0["stdout"] != "ok\n" {
+			t.Fatalf("unexpected hook[0] JSON: %v", h0)
+		}
+		if h1["status"] != "failed" || h1["scope"] != "global" || h1["exit_code"] != float64(3) || h1["stderr"] != "bad\n" {
+			t.Fatalf("unexpected hook[1] JSON: %v", h1)
+		}
+		if _, hasProfile := h1["profile"]; hasProfile {
+			t.Fatalf("expected global hook profile omitted, got %v", h1["profile"])
 		}
 	})
 }
