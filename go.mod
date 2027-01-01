@@ -3,7 +3,7 @@ module github.com/EndlessTrax/kura
 go 1.26.0
 
 require (
-	github.com/bmatcuk/doublestar/v4 v4.10.7
+	github.com/bmatcuk/doublestar/v4 v4.10.9
 	go.yaml.in/yaml/v3 v3.0.6
 )
 
